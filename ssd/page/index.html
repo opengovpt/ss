@@ -1,0 +1,91 @@
+<!DOCTYPE html>
+<html lang="pt">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ssd — Segurança Social Direta (PSi)</title>
+  <link rel="stylesheet" href="/app.css">
+</head>
+<body>
+  <main class="wrap">
+    <header class="top">
+      <div>
+        <h1>ssd</h1>
+        <p class="lead">Segurança Social Direta · PSi (Simplificação do Ciclo Contributivo DL 127/2025, Conta Corrente e Vínculos)</p>
+      </div>
+      <span id="env-pill" class="pill">A verificar…</span>
+    </header>
+
+    <div id="prod-banner" class="banner banner-warn hidden">
+      <strong>Ambiente de Produção (app.seg-social.pt):</strong> toda a submissão confirmada nesta página tem efeitos reais na Segurança Social.
+    </div>
+
+    <section class="card" id="connect-card">
+      <h2 id="connect-heading">Ligar à Segurança Social Direta</h2>
+      <p id="connect-note" class="muted">As credenciais ficam apenas na memória deste computador. Nenhuma remuneração, confirmação mensal, emissão de guia ou vínculo é enviado sem a sua aprovação expressa nesta página.</p>
+      <form id="connect-form" class="form">
+        <label>
+          <span>NISS (11 dígitos)</span>
+          <input id="niss" name="niss" type="text" inputmode="numeric" autocomplete="username" placeholder="20000073112" required maxlength="11">
+        </label>
+        <label>
+          <span>Palavra-passe Segurança Social Direta</span>
+          <input id="password" name="password" type="password" autocomplete="current-password" required maxlength="200">
+        </label>
+        <div class="actions">
+          <button type="submit" id="connect-btn" class="btn primary">Ligar sessão</button>
+          <button type="button" id="quit-offline-btn" class="btn ghost">Terminar o ssd</button>
+        </div>
+        <p id="connect-error" class="error hidden" role="alert"></p>
+      </form>
+    </section>
+
+    <section class="card hidden" id="session-card">
+      <div class="row-between">
+        <div>
+          <h2 id="session-user">Ligado</h2>
+          <p id="session-meta" class="muted"></p>
+        </div>
+        <div class="actions">
+          <button type="button" id="disconnect-btn" class="btn ghost">Desligar sessão</button>
+          <button type="button" id="quit-btn" class="btn danger">Terminar o ssd</button>
+        </div>
+      </div>
+
+      <h3>Submissões preparadas para aprovação</h3>
+      <p class="muted">Revê o conteúdo JSON exato e o resumo SHA-256 antes de confirmar o envio à Segurança Social.</p>
+      <p id="session-error" class="error hidden" role="alert"></p>
+      <div id="pending-list" class="list"></div>
+
+      <div class="row-between history-head">
+        <h3>Histórico da sessão</h3>
+        <button type="button" id="clear-completed-btn" class="btn ghost small hidden">Limpar concluídas</button>
+      </div>
+      <div id="history-list" class="list"></div>
+    </section>
+
+    <section class="card" id="offline-card">
+      <h2>Validação offline de NISS</h2>
+      <p class="muted">Verifica localmente os 11 dígitos e o dígito de controlo oficial sem enviar dados para a rede.</p>
+      <form id="niss-check-form" class="inline-form">
+        <input id="niss-check-input" type="text" inputmode="numeric" placeholder="Ex.: 20000073112" maxlength="14" aria-label="NISS a validar">
+        <button type="submit" class="btn">Validar NISS</button>
+      </form>
+      <p id="niss-check-result" class="muted hidden"></p>
+    </section>
+
+    <dialog id="payload-dialog" class="dialog">
+      <div class="dialog-head">
+        <h3 id="payload-title">Conteúdo da submissão</h3>
+        <button type="button" id="payload-close" class="btn ghost small">Fechar</button>
+      </div>
+      <pre id="payload-body" class="code"></pre>
+    </dialog>
+
+    <footer class="foot">
+      <span id="foot-info">Só neste computador · OpenAPI em /openapi.json · MCP em /mcp</span>
+    </footer>
+  </main>
+  <script src="/app.js"></script>
+</body>
+</html>

@@ -159,9 +159,15 @@ func (c *Client) doJSON(ctx context.Context, method, path string, query url.Valu
 	limited := io.LimitReader(resp.Body, maxResponseBytes+1)
 	raw, err := io.ReadAll(limited)
 	if err != nil {
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			return fmt.Errorf("%w: HTTP %d read response: %v", ErrUnknownOutcome, resp.StatusCode, err)
+		}
 		return fmt.Errorf("read response: %w", err)
 	}
 	if len(raw) > maxResponseBytes {
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			return fmt.Errorf("%w: HTTP %d response exceeded 8 MiB limit", ErrUnknownOutcome, resp.StatusCode)
+		}
 		return errors.New("ss API response exceeded 8 MiB limit")
 	}
 
@@ -172,7 +178,7 @@ func (c *Client) doJSON(ctx context.Context, method, path string, query url.Valu
 		return nil
 	}
 	if err := json.Unmarshal(raw, out); err != nil {
-		return fmt.Errorf("decode response: %w", err)
+		return fmt.Errorf("%w: HTTP %d decode response: %v", ErrUnknownOutcome, resp.StatusCode, err)
 	}
 	return nil
 }
@@ -316,6 +322,7 @@ func (c *Client) ValoresApuradosTrabalhador(ctx context.Context, nissEE, anoMes,
 }
 
 // ObrigacaoPorTrabalhador lists monthly obligation totals per worker (EEAO-O033).
+// Page numbers are 0-based; size must be <= 50 (0 lets the server choose its default).
 func (c *Client) ObrigacaoPorTrabalhador(ctx context.Context, nissEE, anoMes string, page, size int) ([]TrabalhadorObrigacaoMensal, error) {
 	ee, err := ParseNISS(nissEE)
 	if err != nil {
@@ -324,8 +331,14 @@ func (c *Client) ObrigacaoPorTrabalhador(ctx context.Context, nissEE, anoMes str
 	if err := ValidateYearMonth(anoMes); err != nil {
 		return nil, fmt.Errorf("anoMes: %w", err)
 	}
+	if page < 0 {
+		return nil, invalidInput("page must be >= 0")
+	}
+	if size < 0 || size > MaxPageSize {
+		return nil, invalidInput(fmt.Sprintf("size must be between 0 and %d", MaxPageSize))
+	}
 	q := url.Values{}
-	if page > 0 {
+	if page >= 0 && (page > 0 || size > 0) {
 		q.Set("num-pagina", strconv.Itoa(page))
 	}
 	if size > 0 {
@@ -338,6 +351,7 @@ func (c *Client) ObrigacaoPorTrabalhador(ctx context.Context, nissEE, anoMes str
 }
 
 // ValoresApuradosTrabalhadores lists paginated detailed assessed values per worker (EEAO-O176).
+// Page numbers are 0-based; size must be <= 50 (0 lets the server choose its default).
 func (c *Client) ValoresApuradosTrabalhadores(ctx context.Context, nissEE, anoMes string, page, size int) (*ValoresApuradosTrabalhadoresPage, error) {
 	ee, err := ParseNISS(nissEE)
 	if err != nil {
@@ -346,8 +360,14 @@ func (c *Client) ValoresApuradosTrabalhadores(ctx context.Context, nissEE, anoMe
 	if err := ValidateYearMonth(anoMes); err != nil {
 		return nil, fmt.Errorf("anoMes: %w", err)
 	}
+	if page < 0 {
+		return nil, invalidInput("page must be >= 0")
+	}
+	if size < 0 || size > MaxPageSize {
+		return nil, invalidInput(fmt.Sprintf("size must be between 0 and %d", MaxPageSize))
+	}
 	q := url.Values{}
-	if page > 0 {
+	if page >= 0 && (page > 0 || size > 0) {
 		q.Set("num-pagina", strconv.Itoa(page))
 	}
 	if size > 0 {
@@ -455,16 +475,20 @@ func (c *Client) MotivosPedido(ctx context.Context, nissEE string) ([]MotivoPedi
 }
 
 // Pedidos lists late-submission requests for an employer (EEAO-O075).
+// Per the OpenAPI specification, num-pagina is 0-based and tam-pagina is at most 50.
 func (c *Client) Pedidos(ctx context.Context, nissEE string, page, size int) ([]PedidoResumo, error) {
 	ee, err := ParseNISS(nissEE)
 	if err != nil {
 		return nil, fmt.Errorf("nissEE: %w", err)
 	}
-	if page <= 0 {
-		page = 1
+	if page < 0 {
+		return nil, invalidInput("page must be >= 0 (0-based)")
 	}
-	if size <= 0 {
+	if size == 0 {
 		size = 20
+	}
+	if size < 0 || size > MaxPageSize {
+		return nil, invalidInput(fmt.Sprintf("size must be between 1 and %d", MaxPageSize))
 	}
 	q := url.Values{
 		"num-pagina": {strconv.Itoa(page)},
@@ -511,7 +535,10 @@ func (c *Client) CriarPedido(ctx context.Context, nissEE string, req CriarPedido
 		return nil, fmt.Errorf("nissEE: %w", err)
 	}
 	if strings.TrimSpace(req.CodigoMotivo) == "" {
-		return nil, errors.New("codigoMotivo is required")
+		return nil, invalidInput("codigoMotivo is required")
+	}
+	if s := string(req.NumeroPedidoOrigem); s != "" && !isValidJSONNonNegInt(s) {
+		return nil, invalidInput("numeroPedidoOrigem must be a valid JSON unsigned integer without leading zeros")
 	}
 	var out CriarPedidoResponse
 	path := fmt.Sprintf("/eeaoc/pedido/entidade-empregadora/%d", ee)
@@ -522,6 +549,25 @@ func (c *Client) CriarPedido(ctx context.Context, nissEE string, req CriarPedido
 }
 
 // ---------- CI (Conta Corrente e Documentos de Pagamento) ----------
+
+func checkCIResult(code, msg string, allowed ...string) error {
+	if code == "" {
+		return nil
+	}
+	for _, ok := range allowed {
+		if code == ok {
+			return nil
+		}
+	}
+	if msg == "" {
+		msg = "Segurança Social CI returned non-success codigoResultado"
+	}
+	return &APIError{
+		StatusCode:      http.StatusOK,
+		CodigoResultado: sanitizeErrText(code),
+		Message:         sanitizeErrText(msg),
+	}
+}
 
 // ValoresAPagamento returns current amounts due grouped by scope (CI-O148).
 func (c *Client) ValoresAPagamento(ctx context.Context, nissRepresentado string) (*ValoresAPagamentoResponse, error) {
@@ -538,6 +584,9 @@ func (c *Client) ValoresAPagamento(ctx context.Context, nissRepresentado string)
 	if err := c.doJSON(ctx, http.MethodPost, "/ci/documento-pagamento/lista-valores-a-pagamento", nil, body, &out); err != nil {
 		return nil, err
 	}
+	if err := checkCIResult(out.CodigoResultado, "", "1", "4", "15"); err != nil {
+		return nil, err
+	}
 	return &out, nil
 }
 
@@ -552,6 +601,9 @@ func (c *Client) DocumentosPagamento(ctx context.Context, nissRepresentado strin
 	}
 	var out ConsultaDocumentosPagamentoResponse
 	if err := c.doJSON(ctx, http.MethodGet, "/ci/documento-pagamento/consulta", q, nil, &out); err != nil {
+		return nil, err
+	}
+	if err := checkCIResult(out.CodigoResultado, out.Mensagem, "1", "4"); err != nil {
 		return nil, err
 	}
 	return &out, nil
@@ -574,6 +626,9 @@ func (c *Client) ComprovativosPagamento(ctx context.Context, anoPagamento, nissR
 	if err := c.doJSON(ctx, http.MethodGet, path, q, nil, &out); err != nil {
 		return nil, err
 	}
+	if err := checkCIResult(out.CodigoResultado, out.Mensagem, "1", "4"); err != nil {
+		return nil, err
+	}
 	return &out, nil
 }
 
@@ -587,18 +642,24 @@ func (c *Client) PedirEmissaoPagamento(ctx context.Context, req PedidoEmissaoPag
 	if err := c.doJSON(ctx, http.MethodPost, "/ci/documento-pagamento/pedido-emissao", nil, req, &out); err != nil {
 		return nil, err
 	}
+	if err := checkCIResult(out.CodigoResultado, out.Mensagem, "1", "10", "11"); err != nil {
+		return nil, err
+	}
 	return &out, nil
 }
 
 // ConsultarPedidoEmissao checks the result of an asynchronous payment document issuance request (CI-O084 GET).
 func (c *Client) ConsultarPedidoEmissao(ctx context.Context, chave string) (*ConsultaPedidoEmissaoResponse, error) {
 	chave = strings.TrimSpace(chave)
-	if chave == "" || !isAllASCIIUnsignedDigits(chave) {
-		return nil, errors.New("chave must contain only ASCII digits")
+	if err := ValidateDocumentID(chave); err != nil {
+		return nil, fmt.Errorf("chave: %w", err)
 	}
 	var out ConsultaPedidoEmissaoResponse
 	path := fmt.Sprintf("/ci/documento-pagamento/consulta-pedido/%s", url.PathEscape(chave))
 	if err := c.doJSON(ctx, http.MethodGet, path, nil, nil, &out); err != nil {
+		return nil, err
+	}
+	if err := checkCIResult(out.CodigoResultado, out.Mensagem, "1", "10", "15"); err != nil {
 		return nil, err
 	}
 	return &out, nil
@@ -607,8 +668,8 @@ func (c *Client) ConsultarPedidoEmissao(ctx context.Context, chave string) (*Con
 // CancelarDocumentoPagamento cancels an unpaid payment document (CI-O081 PUT).
 func (c *Client) CancelarDocumentoPagamento(ctx context.Context, identificadorDocumento, nissRepresentado string) (*CancelamentoDocumentoPagamentoResponse, error) {
 	id := strings.TrimSpace(identificadorDocumento)
-	if id == "" || !isAllASCIIUnsignedDigits(id) {
-		return nil, errors.New("identificadorDocumento must contain only ASCII digits")
+	if err := ValidateDocumentID(id); err != nil {
+		return nil, fmt.Errorf("identificadorDocumento: %w", err)
 	}
 	q := url.Values{}
 	if strings.TrimSpace(nissRepresentado) != "" {
@@ -620,6 +681,9 @@ func (c *Client) CancelarDocumentoPagamento(ctx context.Context, identificadorDo
 	var out CancelamentoDocumentoPagamentoResponse
 	path := fmt.Sprintf("/ci/documento-pagamento/%s", url.PathEscape(id))
 	if err := c.doJSON(ctx, http.MethodPut, path, q, nil, &out); err != nil {
+		return nil, err
+	}
+	if err := checkCIResult(out.CodigoResultado, out.Mensagem, "1"); err != nil {
 		return nil, err
 	}
 	return &out, nil

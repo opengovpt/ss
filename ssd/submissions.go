@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"slices"
@@ -19,8 +20,9 @@ import (
 )
 
 const (
-	submitTimeout = 60 * time.Second
-	maxStoredSubs = 500
+	submitTimeout         = 60 * time.Second
+	maxStoredSubs         = 100
+	maxStoredPayloadBytes = 16 << 20 // 16 MiB total across all pending previews
 )
 
 // Submission is a validated mutating Segurança Social PSi request waiting in memory
@@ -31,7 +33,7 @@ type Submission struct {
 	Environment string    `json:"environment"`
 	Summary     string    `json:"summary"`
 	SHA256      string    `json:"sha256"`
-	Status      string    `json:"status" enum:"pending,sending,sent,failed"`
+	Status      string    `json:"status" enum:"pending,sending,sent,failed,unknown"`
 	Expires     time.Time `json:"expires"`
 	PayloadURL  string    `json:"payloadUrl,omitempty"`
 	ConfirmURL  string    `json:"confirmUrl"`
@@ -94,6 +96,13 @@ func (st *submissionStore) add(op, env, summary string, payload []byte, send sen
 	if len(st.m) >= maxStoredSubs {
 		return Submission{}, huma.Error429TooManyRequests("too many in-memory submissions; cancel or clear entries first")
 	}
+	var totalBytes int64
+	for _, existing := range st.m {
+		totalBytes += int64(len(existing.payload))
+	}
+	if totalBytes+int64(len(e.payload)) > maxStoredPayloadBytes {
+		return Submission{}, huma.Error429TooManyRequests("pending submission memory limit (16 MiB) reached; confirm or cancel existing previews first")
+	}
 	st.m[id] = e
 	return e.Submission, nil
 }
@@ -122,7 +131,7 @@ func (st *submissionStore) list() []Submission {
 		out = append(out, e.Submission)
 	}
 	slices.SortFunc(out, func(a, b Submission) int {
-		if c := b.Expires.Compare(a.Expires); c != 0 {
+		if c := a.Expires.Compare(b.Expires); c != 0 {
 			return c
 		}
 		return strings.Compare(a.ID, b.ID)
@@ -162,7 +171,7 @@ func (st *submissionStore) clearCompleted() int {
 	st.sweepLocked()
 	n := 0
 	for id, e := range st.m {
-		if e.Status == "sent" || e.Status == "failed" {
+		if e.Status == "sent" || e.Status == "failed" || e.Status == "unknown" {
 			delete(st.m, id)
 			n++
 		}
@@ -217,19 +226,43 @@ func (st *submissionStore) take(id string) (*submissionEntry, error) {
 	return &cp, nil
 }
 
+func isDefiniteFailure(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ss.ErrInvalidInput) {
+		return true
+	}
+	var iss ss.Issue
+	if errors.As(err, &iss) {
+		return true
+	}
+	var apiErr *ss.APIError
+	if errors.As(err, &apiErr) {
+		// Definite non-5xx rejection (4xx or HTTP 200 with non-success CI codigoResultado).
+		return apiErr.StatusCode >= 200 && apiErr.StatusCode < 500
+	}
+	return false
+}
+
 func (st *submissionStore) finish(id string, res any, err error) Submission {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	e, ok := st.m[id]
 	if !ok {
-		return Submission{ID: id, Status: "failed", Error: "submission expired while sending"}
+		return Submission{ID: id, Status: "unknown", Error: "submission expired while sending; check Segurança Social Direta before retrying"}
 	}
 	e.payload = nil
 	e.PayloadURL = ""
 	e.Expires = time.Now().Add(st.ttl).UTC().Truncate(time.Second)
 	if err != nil {
-		e.Status = "failed"
-		e.Error = err.Error()
+		if isDefiniteFailure(err) {
+			e.Status = "failed"
+			e.Error = err.Error()
+		} else {
+			e.Status = "unknown"
+			e.Error = "outcome unknown after transmission (" + err.Error() + "); verify in Segurança Social Direta before retrying"
+		}
 	} else {
 		e.Status = "sent"
 		e.Result = res
@@ -357,8 +390,8 @@ func (s *service) registerSubmissions() {
 		Summary:     "Prepare cancelling an unpaid payment document (CI-O081) for human confirmation",
 	}, true, false, false, func(ctx context.Context, in *prepCancelPagIn) (*submissionOut, error) {
 		id := strings.TrimSpace(in.Body.IdentificadorDocumento)
-		if id == "" {
-			return nil, huma.Error422UnprocessableEntity("identificadorDocumento is required")
+		if err := ss.ValidateDocumentID(id); err != nil {
+			return nil, huma.Error422UnprocessableEntity("invalid identificadorDocumento: " + err.Error())
 		}
 		rep := strings.TrimSpace(in.Body.NISSRepresentado)
 		if rep != "" {
@@ -366,7 +399,10 @@ func (s *service) registerSubmissions() {
 				return nil, huma.Error422UnprocessableEntity("invalid nissRepresentado: " + err.Error())
 			}
 		}
-		raw, _ := json.MarshalIndent(in.Body, "", "  ")
+		raw, _ := json.MarshalIndent(map[string]string{
+			"identificadorDocumento": id,
+			"nissRepresentado":       rep,
+		}, "", "  ")
 		summary := fmt.Sprintf("Cancelar documento de pagamento #%s", id)
 		sub, err := s.addPrepared("CI-O081(CancelarDocumentoPagamento)", summary, raw, func(ctx context.Context, c *ss.Client) (any, error) {
 			return c.CancelarDocumentoPagamento(ctx, id, rep)
@@ -417,6 +453,43 @@ func (s *service) registerSubmissions() {
 		return &submissionOut{Body: sub}, nil
 	})
 
+	// 6. Prepare ASCD-O113 Emitir Declaração de Situação Contributiva
+	type prepSCIn struct {
+		Body struct {
+			NISSSolicitante string `json:"nissSolicitante,omitempty" doc:"Requester NISS (defaults to active session NISS)."`
+			NISSSolicitado  string `json:"nissSolicitado" doc:"11-digit NISS for which a contributory situation certificate is requested."`
+		}
+	}
+	add(s, huma.Operation{
+		OperationID: "prepare-situacao-contributiva",
+		Method:      http.MethodPost,
+		Path:        "/v1/ss/prepare-situacao-contributiva",
+		Tags:        subTags,
+		Summary:     "Prepare requesting a contributory situation declaration/certificate (ASCD-O113) for human confirmation",
+	}, true, false, false, func(ctx context.Context, in *prepSCIn) (*submissionOut, error) {
+		sessNISS, _ := s.hasSession()
+		sol, err := s.resolveNISSEE(in.Body.NISSSolicitante, sessNISS)
+		if err != nil {
+			return nil, err
+		}
+		alvo := strings.TrimSpace(in.Body.NISSSolicitado)
+		if err := ss.ValidateNISS(alvo); err != nil {
+			return nil, huma.Error422UnprocessableEntity("invalid nissSolicitado: " + err.Error())
+		}
+		raw, _ := json.MarshalIndent(map[string]string{
+			"nissSolicitante": sol,
+			"nissSolicitado":  alvo,
+		}, "", "  ")
+		summary := fmt.Sprintf("Emitir declaração de situação contributiva · NISS %s", alvo)
+		sub, err := s.addPrepared("ASCD-O113(SituacaoContributiva)", summary, raw, func(ctx context.Context, c *ss.Client) (any, error) {
+			return c.SituacaoContributiva(ctx, sol, alvo)
+		})
+		if err != nil {
+			return nil, err
+		}
+		return &submissionOut{Body: sub}, nil
+	})
+
 	// Reader status check
 	type idIn struct {
 		ID string `path:"id" json:"id" doc:"Submission preview ID returned by prepare-*."`
@@ -453,6 +526,10 @@ func (s *service) registerSubmissions() {
 	})))
 
 	// Human-only confirmation (approver token ONLY, NEVER exposed via MCP)
+	type confirmIn struct {
+		ID     string `path:"id" json:"id" doc:"Submission preview ID returned by prepare-*."`
+		SHA256 string `query:"sha256" doc:"Optional expected SHA-256 hex digest to bind confirmation to the exact inspected payload."`
+	}
 	add(s, huma.Operation{
 		OperationID: "confirm-submission",
 		Method:      http.MethodPost,
@@ -460,12 +537,25 @@ func (s *service) registerSubmissions() {
 		Tags:        subTags,
 		Summary:     "Confirm and transmit a prepared submission to Segurança Social (approver token only)",
 		Metadata:    map[string]any{approveMeta: true},
-	}, false, false, true, func(ctx context.Context, in *idIn) (*submissionOut, error) {
+	}, false, false, true, func(ctx context.Context, in *confirmIn) (*submissionOut, error) {
+		if in.SHA256 != "" {
+			e, err := s.submissions.get(in.ID)
+			if err != nil {
+				return nil, err
+			}
+			if e.SHA256 != in.SHA256 {
+				return nil, huma.Error409Conflict("submission SHA-256 does not match expected digest")
+			}
+		}
 		client, entry, err := s.beginConfirm(in.ID)
 		if err != nil {
 			return nil, err
 		}
-		sendCtx, cancel := context.WithTimeout(ctx, submitTimeout)
+		s.sendWG.Add(1)
+		defer s.sendWG.Done()
+		// Detach from caller HTTP cancellation and server shutdown so an in-flight write
+		// to Segurança Social finishes cleanly and never gets misclassified as a retryable failure.
+		sendCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), submitTimeout)
 		defer cancel()
 		res, serr := entry.send(sendCtx, client)
 		done := s.submissions.finish(in.ID, res, serr)

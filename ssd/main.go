@@ -14,6 +14,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"strings"
@@ -63,7 +64,7 @@ func main() {
 		err = &exitError{code: 2, err: fmt.Errorf("unknown command %q: ssd app | serve | fake | openapi | mcp | version", cmd)}
 	}
 	if err != nil {
-		code := 2
+		code := 1
 		var ee *exitError
 		if errors.As(err, &ee) {
 			code = ee.code
@@ -118,12 +119,56 @@ func isPeriodicToken(s string) bool {
 	return false
 }
 
+func isProdPSiURL(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(u.Hostname(), "app.seg-social.pt")
+}
+
+func isQualityPSiURL(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(u.Hostname(), "extwww.seg-social.pt")
+}
+
+func validatePSiOverrides(env ss.Env, cleanURL string) error {
+	if cleanURL == "" {
+		return nil
+	}
+	if err := checkMCPURL(cleanURL); err != nil {
+		return fmt.Errorf("PSi base URL %q: %w", cleanURL, err)
+	}
+	if env == ss.EnvQuality && isProdPSiURL(cleanURL) {
+		return errors.New("refusing production Segurança Social host (app.seg-social.pt) under --env quality; pass --env prod explicitly")
+	}
+	if env == ss.EnvProd && (isLoopbackURL(cleanURL) || isQualityPSiURL(cleanURL)) {
+		return errors.New("refusing to mix --env prod with a loopback or quality --psi override; use --env quality instead")
+	}
+	return nil
+}
+
+func readSecretFile(path string) (string, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimRight(string(b), "\r\n"), nil
+}
+
 func serve(ctx context.Context, log *slog.Logger, args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
 	addr := fs.String("addr", "127.0.0.1:8080", "address to listen on (place TLS in front for non-loopback)")
 	envName := fs.String("env", string(ss.EnvQuality), "Segurança Social PSi environment: quality (default) or prod")
 	offline := fs.Bool("offline", false, "run offline NISS and remuneration validation tools only without PSi credentials")
 	psiURL := fs.String("psi", "", "override Segurança Social PSi REST base URL (e.g. http://127.0.0.1:8081)")
+	tokenFile := fs.String("token-file", "", "read reader bearer token from a 0600 file instead of SSD_TOKEN env var")
+	approverFile := fs.String("approver-token-file", "", "read approver bearer token from a 0600 file instead of SSD_APPROVER_TOKEN env var")
+	passFile := fs.String("password-file", "", "read Segurança Social password from a 0600 file instead of SS_PASSWORD env var")
+	bearerFile := fs.String("bearer-token-file", "", "read optional Bearer token from a 0600 file instead of SS_BEARER_TOKEN env var")
 	_ = fs.Parse(args)
 	if fs.NArg() > 0 {
 		return &exitError{code: 2, err: errors.New("serve takes no positional arguments")}
@@ -133,8 +178,8 @@ func serve(ctx context.Context, log *slog.Logger, args []string) error {
 		return &exitError{code: 2, err: fmt.Errorf("unknown --env %q (use quality or prod)", *envName)}
 	}
 	cleanURL := strings.TrimRight(strings.TrimSpace(*psiURL), "/")
-	if env == ss.EnvProd && cleanURL != "" && isLoopbackURL(cleanURL) {
-		return &exitError{code: 2, err: errors.New("refusing to mix --env prod with a loopback --psi override")}
+	if err := validatePSiOverrides(env, cleanURL); err != nil {
+		return &exitError{code: 2, err: err}
 	}
 
 	reader := os.Getenv("SSD_TOKEN")
@@ -144,6 +189,29 @@ func serve(ctx context.Context, log *slog.Logger, args []string) error {
 	bearer := os.Getenv("SS_BEARER_TOKEN")
 	for _, k := range []string{"SSD_TOKEN", "SSD_APPROVER_TOKEN", "SS_NISS", "SS_PASSWORD", "SS_BEARER_TOKEN"} {
 		_ = os.Unsetenv(k)
+	}
+	loadFile := func(dst *string, path string) error {
+		if path == "" {
+			return nil
+		}
+		v, err := readSecretFile(path)
+		if err != nil {
+			return err
+		}
+		*dst = v
+		return nil
+	}
+	if err := loadFile(&reader, *tokenFile); err != nil {
+		return &exitError{code: 2, err: err}
+	}
+	if err := loadFile(&approver, *approverFile); err != nil {
+		return &exitError{code: 2, err: err}
+	}
+	if err := loadFile(&pass, *passFile); err != nil {
+		return &exitError{code: 2, err: err}
+	}
+	if err := loadFile(&bearer, *bearerFile); err != nil {
+		return &exitError{code: 2, err: err}
 	}
 
 	if err := validateToken("SSD_TOKEN", reader); err != nil {
@@ -178,12 +246,12 @@ func serve(ctx context.Context, log *slog.Logger, args []string) error {
 	if host, _, err := net.SplitHostPort(*addr); err != nil || !loopback(host) {
 		log.Warn("binding non-loopback address over plain HTTP; place TLS in front for remote callers", "addr", *addr)
 	}
-	_, h := newService(client, env, niss, reader, approver, log)
+	s, h := newService(client, env, niss, reader, approver, log)
 	ln, err := net.Listen("tcp", *addr)
 	if err != nil {
 		return err
 	}
-	return serveOn(ctx, log, ln, h)
+	return serveOn(ctx, log, ln, h, s.waitInFlight)
 }
 
 func runFake(ctx context.Context, log *slog.Logger, args []string) error {
@@ -208,12 +276,23 @@ func runFake(ctx context.Context, log *slog.Logger, args []string) error {
 		return err
 	}
 	log.Info("Segurança Social PSi local simulator listening", "addr", ln.Addr().String())
-	return serveOn(ctx, log, ln, fake.New(*niss, *pass).Handler())
+	return serveOn(ctx, log, ln, fake.New(*niss, *pass).Handler(), nil)
 }
 
-func serveOn(ctx context.Context, log *slog.Logger, ln net.Listener, h http.Handler) error {
+func withWriteDeadlines(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Apply a 60s write deadline on normal endpoints while leaving long-lived MCP SSE streams unbounded.
+		if !(r.URL.Path == "/mcp" && (r.Method == http.MethodGet || r.Header.Get("Mcp-Method") == "subscriptions/listen")) {
+			rc := http.NewResponseController(w)
+			_ = rc.SetWriteDeadline(time.Now().Add(submitTimeout + 15*time.Second))
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func serveOn(ctx context.Context, log *slog.Logger, ln net.Listener, h http.Handler, waitInFlight func(time.Duration)) error {
 	srv := &http.Server{
-		Handler:           h,
+		Handler:           withWriteDeadlines(h),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		IdleTimeout:       120 * time.Second,
@@ -226,6 +305,9 @@ func serveOn(ctx context.Context, log *slog.Logger, ln net.Listener, h http.Hand
 		shut, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 		_ = srv.Shutdown(shut)
+		if waitInFlight != nil {
+			waitInFlight(submitTimeout)
+		}
 	}()
 	log.Info("listening", "addr", ln.Addr().String())
 	if err := srv.Serve(ln); !errors.Is(err, http.ErrServerClosed) {

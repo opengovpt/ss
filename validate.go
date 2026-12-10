@@ -6,7 +6,15 @@ import (
 	"strings"
 )
 
-const maxValidationIssues = 1000
+const (
+	maxValidationIssues = 1000
+	// MaxRemuneracoesBatch is the maximum number of remuneration entries accepted in one batch.
+	MaxRemuneracoesBatch = 1000
+	// MaxPermanentRemuneracoes is the maximum number of period entries in one QLF-O1083 update.
+	MaxPermanentRemuneracoes = 1000
+	// MaxPageSize is the maximum tam-pagina allowed by EEAOC paginated endpoints.
+	MaxPageSize = 50
+)
 
 // CheckRemuneracoes validates an EEAO-O158 remuneration batch before submission.
 // At most 1,000 issues are returned to keep memory bounded on malformed batches.
@@ -31,6 +39,14 @@ func CheckRemuneracoes(nissEE string, valores []ValorRemuneracaoAcerto) []Issue 
 			Code:    "SS-VALORES-EMPTY",
 			Field:   "valores",
 			Message: "at least one remuneration line is required",
+		})
+		return issues
+	}
+	if len(valores) > MaxRemuneracoesBatch {
+		addIssue(Issue{
+			Code:    "SS-VALORES-LIMIT",
+			Field:   "valores",
+			Message: fmt.Sprintf("at most %d remuneration lines are allowed per submission", MaxRemuneracoesBatch),
 		})
 		return issues
 	}
@@ -86,11 +102,11 @@ func CheckRemuneracoes(nissEE string, valores []ValorRemuneracaoAcerto) []Issue 
 				Message: "dias must be between -31 and 31 for adjustment (SIM) entries",
 			})
 		}
-		if math.IsNaN(v.Valor) || math.IsInf(v.Valor, 0) {
+		if !isValidEuroAmount(v.Valor) {
 			addIssue(Issue{
 				Code:    "SS-VALOR",
 				Field:   prefix + ".valor",
-				Message: "valor must be a finite number",
+				Message: "valor must be a finite number with at most 2 decimal places",
 			})
 		} else if v.Acerto == AcertoNao && v.Valor < 0 {
 			addIssue(Issue{
@@ -106,12 +122,12 @@ func CheckRemuneracoes(nissEE string, valores []ValorRemuneracaoAcerto) []Issue 
 				Message: "acerto must be SIM or NAO",
 			})
 		}
-		if s := strings.TrimSpace(string(v.NumeroPedido)); s != "" {
-			if !isAllASCIIUnsignedDigits(s) {
+		if s := string(v.NumeroPedido); s != "" {
+			if !isValidJSONNonNegInt(s) {
 				addIssue(Issue{
 					Code:    "SS-NUMERO-PEDIDO",
 					Field:   prefix + ".numeroPedido",
-					Message: "numeroPedido must contain only ASCII digits",
+					Message: "numeroPedido must be a valid JSON unsigned integer without leading zeros or whitespace",
 				})
 			}
 		}
@@ -209,27 +225,31 @@ func CheckVinculo(req ComunicarVinculoRequest) []Issue {
 			Message: "profissao must be a 5-digit CPP code without dots",
 		})
 	}
-	if math.IsNaN(req.RemuneracaoBase) || math.IsInf(req.RemuneracaoBase, 0) || req.RemuneracaoBase < 0 {
+	if !isValidEuroAmount(req.RemuneracaoBase) || req.RemuneracaoBase < 0 {
 		issues = append(issues, Issue{
 			Code:    "SS-REMUNERACAO-BASE",
 			Field:   "remuneracao-base",
-			Message: "remuneracao-base must be a finite non-negative number",
+			Message: "remuneracao-base must be a finite non-negative amount with at most 2 decimal places",
 		})
 	}
-	checkOptNonNeg := func(field, code string, v *float64) {
+	checkOptNonNeg := func(field, code string, v *float64, euro bool) {
 		if v == nil {
 			return
 		}
-		if math.IsNaN(*v) || math.IsInf(*v, 0) || *v < 0 {
+		if math.IsNaN(*v) || math.IsInf(*v, 0) || *v < 0 || (euro && !isValidEuroAmount(*v)) {
+			msg := field + " must be a finite non-negative number"
+			if euro {
+				msg += " with at most 2 decimal places"
+			}
 			issues = append(issues, Issue{
 				Code:    code,
 				Field:   field,
-				Message: field + " must be a finite non-negative number",
+				Message: msg,
 			})
 		}
 	}
-	checkOptNonNeg("diuturnidades", "SS-DIUTURNIDADES", req.Diuturnidades)
-	checkOptNonNeg("percentagem-trabalho", "SS-PERCENTAGEM", req.PercentagemTrabalho)
+	checkOptNonNeg("diuturnidades", "SS-DIUTURNIDADES", req.Diuturnidades, true)
+	checkOptNonNeg("percentagem-trabalho", "SS-PERCENTAGEM", req.PercentagemTrabalho, false)
 	if req.PercentagemTrabalho != nil && *req.PercentagemTrabalho > 100 {
 		issues = append(issues, Issue{
 			Code:    "SS-PERCENTAGEM",
@@ -237,8 +257,8 @@ func CheckVinculo(req ComunicarVinculoRequest) []Issue {
 			Message: "percentagem-trabalho cannot exceed 100",
 		})
 	}
-	checkOptNonNeg("horas-trabalho", "SS-HORAS", req.HorasTrabalho)
-	checkOptNonNeg("dias-trabalho", "SS-DIAS-TRABALHO", req.DiasTrabalho)
+	checkOptNonNeg("horas-trabalho", "SS-HORAS", req.HorasTrabalho, false)
+	checkOptNonNeg("dias-trabalho", "SS-DIAS-TRABALHO", req.DiasTrabalho, false)
 	if req.NISSTrabalhadorSubstituir != 0 {
 		if _, err := FormatNISS(req.NISSTrabalhadorSubstituir); err != nil {
 			issues = append(issues, Issue{
@@ -266,17 +286,23 @@ func CheckVinculo(req ComunicarVinculoRequest) []Issue {
 }
 
 // CheckRemuneracoesPermanentes validates a QLF-O1083 permanent remuneration update.
+// At most 1,000 issues are returned.
 func CheckRemuneracoesPermanentes(req ComunicarRemuneracoesPermanentesRequest) []Issue {
 	var issues []Issue
+	addIssue := func(iss Issue) {
+		if len(issues) < maxValidationIssues {
+			issues = append(issues, iss)
+		}
+	}
 	if _, err := FormatNISS(req.NISSEntidadeEmpregadora); err != nil {
-		issues = append(issues, Issue{
+		addIssue(Issue{
 			Code:    "SS-NISS-EE",
 			Field:   "niss-entidade-empregadora",
 			Message: err.Error(),
 		})
 	}
 	if _, err := FormatNISS(req.NISSTrabalhador); err != nil {
-		issues = append(issues, Issue{
+		addIssue(Issue{
 			Code:    "SS-NISS-TRAB",
 			Field:   "niss-trabalhador",
 			Message: err.Error(),
@@ -284,7 +310,7 @@ func CheckRemuneracoesPermanentes(req ComunicarRemuneracoesPermanentesRequest) [
 	}
 	startErr := ValidateISODate(req.DataInicioPeriodo)
 	if startErr != nil {
-		issues = append(issues, Issue{
+		addIssue(Issue{
 			Code:    "SS-DATA-INICIO",
 			Field:   "data-inicio-periodo",
 			Message: startErr.Error(),
@@ -292,13 +318,13 @@ func CheckRemuneracoesPermanentes(req ComunicarRemuneracoesPermanentesRequest) [
 	}
 	if req.DataFimPeriodo != "" {
 		if err := ValidateISODate(req.DataFimPeriodo); err != nil {
-			issues = append(issues, Issue{
+			addIssue(Issue{
 				Code:    "SS-DATA-FIM",
 				Field:   "data-fim-periodo",
 				Message: err.Error(),
 			})
 		} else if startErr == nil && req.DataFimPeriodo < req.DataInicioPeriodo {
-			issues = append(issues, Issue{
+			addIssue(Issue{
 				Code:    "SS-DATA-FIM",
 				Field:   "data-fim-periodo",
 				Message: "data-fim-periodo cannot precede data-inicio-periodo",
@@ -306,17 +332,28 @@ func CheckRemuneracoesPermanentes(req ComunicarRemuneracoesPermanentesRequest) [
 		}
 	}
 	if strings.TrimSpace(req.TipoRemuneracao) == "" {
-		issues = append(issues, Issue{
+		addIssue(Issue{
 			Code:    "SS-TIPO-REMUNERACAO",
 			Field:   "tipo-remuneracao",
 			Message: "tipo-remuneracao is required",
 		})
 	}
+	if len(req.Remuneracoes) > MaxPermanentRemuneracoes {
+		addIssue(Issue{
+			Code:    "SS-REMUNERACOES-LIMIT",
+			Field:   "remuneracoes",
+			Message: fmt.Sprintf("at most %d permanent remuneration periods are allowed", MaxPermanentRemuneracoes),
+		})
+		return issues
+	}
 	for i, r := range req.Remuneracoes {
+		if len(issues) >= maxValidationIssues {
+			break
+		}
 		prefix := fmt.Sprintf("remuneracoes[%d]", i)
 		rStartErr := ValidateISODate(r.DataInicioRemuneracao)
 		if rStartErr != nil {
-			issues = append(issues, Issue{
+			addIssue(Issue{
 				Code:    "SS-DATA-INICIO",
 				Field:   prefix + ".data-inicio-remuneracao",
 				Message: rStartErr.Error(),
@@ -324,28 +361,46 @@ func CheckRemuneracoesPermanentes(req ComunicarRemuneracoesPermanentesRequest) [
 		}
 		if r.DataFimRemuneracao != "" {
 			if err := ValidateISODate(r.DataFimRemuneracao); err != nil {
-				issues = append(issues, Issue{
+				addIssue(Issue{
 					Code:    "SS-DATA-FIM",
 					Field:   prefix + ".data-fim-remuneracao",
 					Message: err.Error(),
 				})
 			} else if rStartErr == nil && r.DataFimRemuneracao < r.DataInicioRemuneracao {
-				issues = append(issues, Issue{
+				addIssue(Issue{
 					Code:    "SS-DATA-FIM",
 					Field:   prefix + ".data-fim-remuneracao",
 					Message: "data-fim-remuneracao cannot precede data-inicio-remuneracao",
 				})
 			}
 		}
-		if math.IsNaN(r.ValorRemuneracao) || math.IsInf(r.ValorRemuneracao, 0) || r.ValorRemuneracao < 0 {
-			issues = append(issues, Issue{
+		if !isValidEuroAmount(r.ValorRemuneracao) || r.ValorRemuneracao < 0 {
+			addIssue(Issue{
 				Code:    "SS-VALOR",
 				Field:   prefix + ".valor-remuneracao",
-				Message: "valor-remuneracao must be a finite non-negative number",
+				Message: "valor-remuneracao must be a finite non-negative amount with at most 2 decimal places",
 			})
 		}
 	}
 	return issues
+}
+
+func isValidEuroAmount(v float64) bool {
+	if math.IsNaN(v) || math.IsInf(v, 0) || math.Abs(v) > 1e12 {
+		return false
+	}
+	scaled := v * 100
+	return math.Abs(scaled-math.Round(scaled)) <= 1e-6
+}
+
+func isValidJSONNonNegInt(s string) bool {
+	if len(s) == 0 || len(s) > 18 || !isAllASCIIUnsignedDigits(s) {
+		return false
+	}
+	if len(s) > 1 && s[0] == '0' {
+		return false
+	}
+	return true
 }
 
 func isAllASCIIUnsignedDigits(s string) bool {

@@ -42,6 +42,8 @@
     if (st.env === 'prod') {
       pill.textContent = 'Produção · Segurança Social Direta';
       pill.classList.add('prod');
+      const targetName = st.customTarget ? st.target : 'app.seg-social.pt';
+      $('prod-banner-title').textContent = 'Ambiente de Produção (' + targetName + '):';
       prodBanner.classList.remove('hidden');
     } else if (st.localTest) {
       pill.textContent = 'Simulador local';
@@ -75,7 +77,7 @@
     historyEl.replaceChildren();
 
     const pending = (subs || []).filter((s) => s.status === 'pending' || s.status === 'sending');
-    const done = (subs || []).filter((s) => s.status === 'sent' || s.status === 'failed');
+    const done = (subs || []).filter((s) => s.status === 'sent' || s.status === 'failed' || s.status === 'unknown');
 
     if (pending.length === 0) {
       const p = document.createElement('p');
@@ -173,7 +175,7 @@
         okBtn.disabled = true;
         showSessionError('');
         try {
-          await apiJSON(s.confirmUrl, { method: 'POST', approver: true });
+          await apiJSON(s.confirmUrl + '?sha256=' + encodeURIComponent(s.sha256), { method: 'POST', approver: true });
           await refreshSession();
         } catch (err) {
           showSessionError(err.message);
@@ -212,6 +214,7 @@
     });
     const text = await resp.text();
     $('payload-title').textContent = s.operation + ' · ' + s.id;
+    $('payload-sha').textContent = 'SHA-256: ' + s.sha256;
     $('payload-body').textContent = text;
     $('payload-dialog').showModal();
   }
@@ -269,19 +272,25 @@
   });
 
   $('disconnect-btn').addEventListener('click', async () => {
+    showSessionError('');
     try {
       await apiJSON('/v1/app/disconnect', { method: 'POST', approver: true });
-    } catch (_) {}
-    approverToken = '';
-    await refreshSession();
+      approverToken = '';
+      await refreshSession();
+    } catch (err) {
+      showSessionError(err.message);
+    }
   });
 
   $('quit-btn').addEventListener('click', async () => {
+    showSessionError('');
     try {
       await apiJSON('/v1/app/quit', { method: 'POST', approver: true });
-    } catch (_) {}
-    clearInterval(pollTimer);
-    document.body.textContent = 'ssd terminado.';
+      clearInterval(pollTimer);
+      document.body.textContent = 'ssd terminado.';
+    } catch (err) {
+      showSessionError(err.message);
+    }
   });
 
   $('quit-offline-btn').addEventListener('click', async () => {

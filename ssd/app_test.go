@@ -173,4 +173,66 @@ func TestProdRefusesLoopbackOverride(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected --env prod with loopback --psi to be refused")
 	}
+	// SF: --env quality must refuse production host app.seg-social.pt.
+	err = runApp(context.Background(), slog.New(slog.DiscardHandler), []string{
+		"--env", "quality",
+		"--psi", "https://app.seg-social.pt/ptss/rest",
+		"--no-browser",
+	}, io.Discard)
+	if err == nil {
+		t.Fatal("expected --env quality with app.seg-social.pt to be refused")
+	}
+	// SF: --env prod must refuse quality host extwww.seg-social.pt.
+	err = runApp(context.Background(), slog.New(slog.DiscardHandler), []string{
+		"--env", "prod",
+		"--psi", "https://extwww.seg-social.pt/ptss/rest",
+		"--no-browser",
+	}, io.Discard)
+	if err == nil {
+		t.Fatal("expected --env prod with extwww.seg-social.pt to be refused")
+	}
+}
+
+func TestLoginProbeRejectsGeneric404AndAcceptsCode4(t *testing.T) {
+	// Generic 404 (not CI-O082 codigoResultado="4") must NOT be treated as valid login!
+	generic404 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(`not found`))
+	}))
+	defer generic404.Close()
+
+	dir := t.TempDir()
+	oldNoteDir := noteDir
+	noteDir = func() (string, error) { return dir, nil }
+	defer func() { noteDir = oldNoteDir }()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- runApp(ctx, slog.New(slog.DiscardHandler), []string{
+			"--addr", "127.0.0.1:0", "--psi", generic404.URL, "--no-browser",
+		}, io.Discard)
+	}()
+	defer func() { cancel(); <-done }()
+
+	var n note
+	for i := 0; i < 100; i++ {
+		if got, err := readNote(); err == nil {
+			n = got
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	base := strings.TrimSuffix(n.URL, "/mcp")
+	req, _ := http.NewRequest(http.MethodPost, base+"/app/connect", strings.NewReader(`{"niss":"20000073112","password":"pass"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Ssd-App", "1")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("generic 404 probe must fail login with 401, got %d", resp.StatusCode)
+	}
 }

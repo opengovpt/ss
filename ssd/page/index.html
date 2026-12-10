@@ -17,20 +17,20 @@
     </header>
 
     <div id="prod-banner" class="banner banner-warn hidden">
-      <strong>Ambiente de Produção (app.seg-social.pt):</strong> toda a submissão confirmada nesta página tem efeitos reais na Segurança Social.
+      <strong id="prod-banner-title">Ambiente de Produção (app.seg-social.pt):</strong> toda a submissão confirmada nesta página tem efeitos reais na Segurança Social.
     </div>
 
     <section class="card" id="connect-card">
       <h2 id="connect-heading">Ligar à Segurança Social Direta</h2>
       <p id="connect-note" class="muted">As credenciais ficam apenas na memória deste computador. Nenhuma remuneração, confirmação mensal, emissão de guia ou vínculo é enviado sem a sua aprovação expressa nesta página.</p>
-      <form id="connect-form" class="form">
+      <form id="connect-form" class="form" autocomplete="off">
         <label>
           <span>NISS (11 dígitos)</span>
-          <input id="niss" name="niss" type="text" inputmode="numeric" autocomplete="username" placeholder="20000073112" required maxlength="11">
+          <input id="niss" name="niss" type="text" inputmode="numeric" autocomplete="off" placeholder="20000073112" required maxlength="11">
         </label>
         <label>
           <span>Palavra-passe Segurança Social Direta</span>
-          <input id="password" name="password" type="password" autocomplete="current-password" required maxlength="200">
+          <input id="password" name="password" type="password" autocomplete="off" required maxlength="200">
         </label>
         <div class="actions">
           <button type="submit" id="connect-btn" class="btn primary">Ligar sessão</button>
@@ -79,6 +79,7 @@
         <h3 id="payload-title">Conteúdo da submissão</h3>
         <button type="button" id="payload-close" class="btn ghost small">Fechar</button>
       </div>
+      <p id="payload-sha" class="muted"></p>
       <pre id="payload-body" class="code"></pre>
     </dialog>
 

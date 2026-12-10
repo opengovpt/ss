@@ -31,24 +31,25 @@ func ValidAcerto(a string) bool {
 	return a == AcertoSim || a == AcertoNao
 }
 
-// Remuneration nature codes from the official EEAOC OpenAPI specification.
+// Remuneration nature codes from the EEAOC OpenAPI specification with official
+// Portuguese Segurança Social / OCC Declaração de Remunerações descriptions.
 var naturezaLabels = map[string]string{
-	"A": "Comissões",
-	"B": "Prémios, bónus e outras prestações mensais",
-	"C": "Prémios, bónus e outras prestações não mensais",
-	"D": "Férias não gozadas",
+	"A": "Ajudas de custo e transportes",
+	"B": "Prémios, bónus e outras prestações de caráter mensal",
+	"C": "Comissões",
+	"D": "Compensação por cessação do contrato de trabalho",
 	"F": "Subsídio de férias",
-	"H": "Trabalho suplementar",
-	"I": "Indemnizações e compensações",
-	"M": "Subsídio de alimentação",
+	"H": "Honorários por acumulação",
+	"I": "Compensação remuneratória do contrato intermitente",
+	"M": "Subsídios de caráter regular mensal",
 	"N": "Subsídio de Natal",
-	"O": "Outras remunerações",
+	"O": "Prémios, bónus e outras prestações de caráter não mensal",
 	"P": "Remuneração base",
-	"R": "Subsídios de caráter regular",
-	"S": "Subsídios de caráter não regular",
-	"T": "Diferenças de remuneração / retroativos",
-	"X": "Remunerações em espécie",
-	"2": "Diuturnidades",
+	"R": "Subsídio de refeição",
+	"S": "Trabalho suplementar",
+	"T": "Trabalho noturno",
+	"X": "Subsídios de caráter regular não mensal",
+	"2": "Remunerações referentes a férias pagas e não gozadas por cessação do contrato de trabalho",
 }
 
 // ValidNaturezaRemuneracao reports whether code is an official EEAOC naturezaRemuneracao.

@@ -2,10 +2,12 @@
 
 Zero-dependency Go library (`github.com/opengovpt/ss`) and local human-in-the-loop server (`ssd`) for Portugal's **Segurança Social Direta PSi** REST APIs:
 
-- **EEAOC — Simplificação do Ciclo Contributivo** (Decreto-Lei n.º 127/2025, obrigatório a partir de **1 de janeiro de 2027**): avisos, valores apurados anuais/mensais/por trabalhador, alertas, envio de remunerações v2 (`EEAO-O158`), e confirmação mensal da obrigação contributiva (`EEAO-O173`).
+- **EEAOC — Simplificação do Ciclo Contributivo** (Decreto-Lei n.º 127/2025): avisos, valores apurados anuais/mensais/por trabalhador, alertas, envio de remunerações v2 (`EEAO-O158`), e confirmação mensal da obrigação contributiva (`EEAO-O173`).
 - **CI — Conta Corrente e Pagamentos**: lista de valores a pagamento (`CI-O148`), consulta de documentos de pagamento com referências Multibanco/IBAN (`CI-O082`), comprovativos de pagamento (`CI-O080`), pedido de emissão (`CI-O084`), e cancelamento (`CI-O081`).
 - **QLF — Vínculos e Remunerações Permanentes**: comunicação de vínculos (`QLF-O1051`), consulta e atualização de remunerações permanentes (`QLF-O1081`, `QLF-O1083`).
 - **ASCD — Declaração de Situação Contributiva** (`ASCD-O113`).
+
+> **Independent project.** `ss` and `ssd` are open-source community tools with no affiliation with the Instituto da Segurança Social, I.P.
 
 ## Go library
 
@@ -46,7 +48,9 @@ func main() {
 
 ## On your own computer
 
-`ssd` runs locally on `127.0.0.1`, holds your Segurança Social Direta credentials strictly in memory (never on disk, never in logs), and requires explicit human review and approval in your browser before transmitting any write (remunerations, obligation confirmation, payment document issuance/cancellation, or worker admission) to Segurança Social.
+`ssd` runs locally on `127.0.0.1`, holds your Segurança Social Direta credentials strictly in memory (never on disk, never in logs), and requires explicit human review and approval in your browser before transmitting any mutating or certificate-issuing request (remunerations, obligation confirmation, payment document issuance/cancellation, worker admission, or ASCD-O113 declaration request) to Segurança Social.
+
+When `ssd app` runs, it writes a `0600` local discovery file (`app.json`, containing only the loopback MCP URL and read/prepare-only reader token — never Segurança Social credentials and never the approver token) under your user config directory so `ssd mcp` can attach automatically, and deletes it on clean shutdown.
 
 ### Download a prebuilt binary (no Go required)
 
@@ -85,17 +89,20 @@ While `ssd app` is running, connect any stdio MCP client using:
 ssd mcp
 ```
 
-Every MCP read tool queries Segurança Social directly; every mutating tool (`ss_prepare_*`) only creates a validated in-memory preview. Confirm and cancel endpoints are never exposed over MCP.
+Offline validation MCP tools (`ss_validate_niss`, `ss_validate_remuneracoes`, `ss_code_tables`) work locally without a session; read-only PSi MCP tools query Segurança Social directly when connected; every mutating or certificate-issuing tool (`ss_prepare_*`, including `ss_prepare_situacao_contributiva`) only creates a validated in-memory preview. Confirm, cancel, and clear endpoints are never exposed over MCP.
 
 ## Headless server mode
 
+Prefer `--token-file`, `--approver-token-file`, `--password-file`, and `--bearer-token-file` (`0600` files) on shared Unix systems so secrets are not placed in environment variables (visible via `/proc/<pid>/environ`):
+
 ```bash
-export SSD_TOKEN="$(openssl rand -hex 24)"
-export SSD_APPROVER_TOKEN="$(openssl rand -hex 24)"
-export SS_NISS="20000073112"
-export SS_PASSWORD="..."
-ssd serve --env quality --addr 127.0.0.1:8080
+ssd serve --env quality --addr 127.0.0.1:8080 \
+  --token-file /run/secrets/ssd-token \
+  --approver-token-file /run/secrets/ssd-approver \
+  --password-file /run/secrets/ss-password
 ```
+
+Environment variables (`SSD_TOKEN`, `SSD_APPROVER_TOKEN`, `SS_NISS`, `SS_PASSWORD`, `SS_BEARER_TOKEN`) remain supported as a fallback and are unset immediately after startup.
 
 ## License
 

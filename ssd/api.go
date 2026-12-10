@@ -34,12 +34,15 @@ const instructions = `These tools validate Portuguese Segurança Social NISS ide
 
 Offline tools (validate_niss, validate_remuneracoes, code_tables) work immediately with no Segurança Social session. Read-only PSi tools query Segurança Social Direta directly when connected.
 
-Any mutating operation (ss_prepare_remuneracoes, ss_prepare_confirmar_obrigacao, ss_prepare_emissao_pagamento, ss_prepare_cancelar_pagamento, ss_prepare_vinculo) stages a validated in-memory preview with its id, SHA-256, payloadUrl, and confirmUrl. Nothing is transmitted to Segurança Social until a human inspects the preview and confirms it with their separate approver token on ssd's page or at confirmUrl: no MCP tool can confirm, and you must never ask for the approver token.`
+Any mutating or certificate-issuing operation (ss_prepare_remuneracoes, ss_prepare_confirmar_obrigacao, ss_prepare_emissao_pagamento, ss_prepare_cancelar_pagamento, ss_prepare_vinculo, ss_prepare_situacao_contributiva) stages a validated in-memory preview with its id, SHA-256, payloadUrl, and confirmUrl. Nothing is transmitted to Segurança Social until a human inspects the preview and confirms it with their separate approver token on ssd's page or at confirmUrl: no MCP tool can confirm, and you must never ask for the approver token.`
 
 const (
-	maxBody            = 4 << 20
-	mcpMaxBody         = 4 << 20
+	maxBody            = 512 << 10 // 512 KiB max JSON body (fits full 1,000-line EEAOC batch with margin)
+	mcpMaxBody         = 512 << 10
 	mcpListenMaxBody   = 2 << 10
+	maxJSONArrayItems  = 1000
+	maxJSONDepth       = 64
+	maxValidationErrs  = 50
 	approveMeta        = "approve"
 	maxReentryFailures = 5
 	reentryLockout     = time.Minute
@@ -49,6 +52,9 @@ func init() {
 	huma.DefaultArrayNullable = false
 	newError := huma.NewError
 	huma.NewError = func(status int, msg string, errs ...error) huma.StatusError {
+		if len(errs) > maxValidationErrs {
+			errs = errs[:maxValidationErrs]
+		}
 		for i, e := range errs {
 			var d *huma.ErrorDetail
 			if errors.As(e, &d) {
@@ -91,6 +97,7 @@ type service struct {
 	env                ss.Env
 	reader             string
 	submissions        *submissionStore
+	sendWG             sync.WaitGroup
 	mux                *http.ServeMux
 	unlogged           func(*http.Request) bool
 	api                huma.API
@@ -141,7 +148,98 @@ func newServiceWithOpts(client *ss.Client, env ss.Env, defaultNISS, reader, appr
 	})
 	mux.Handle("/mcp", s.requireReader(scrubMCPErrors(mcpHandler)))
 
-	return s, s.logging(mux)
+	return s, s.logging(guardJSONBody(mux))
+}
+
+func (s *service) waitInFlight(timeout time.Duration) {
+	done := make(chan struct{})
+	go func() {
+		s.sendWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(timeout):
+	}
+}
+
+// checkJSONBounds walks raw JSON tokens without building a DOM and rejects deeply nested
+// structures or any array with more than maxItems elements before Huma schema validation runs.
+func checkJSONBounds(raw []byte, maxItems, maxDepth int) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	type frame struct {
+		isArr bool
+		count int
+	}
+	var stack []frame
+	for {
+		tok, err := dec.Token()
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			// Let the downstream JSON parser report syntax errors uniformly.
+			return nil
+		}
+		if d, ok := tok.(json.Delim); ok {
+			switch d {
+			case '[', '{':
+				if len(stack) > 0 && stack[len(stack)-1].isArr {
+					stack[len(stack)-1].count++
+					if stack[len(stack)-1].count > maxItems {
+						return errors.New("JSON array exceeds maximum allowed length of 1000 items")
+					}
+				}
+				if len(stack) >= maxDepth {
+					return errors.New("JSON nesting depth exceeds maximum allowed depth")
+				}
+				stack = append(stack, frame{isArr: d == '['})
+			case ']', '}':
+				if len(stack) > 0 {
+					stack = stack[:len(stack)-1]
+				}
+			}
+		} else {
+			if len(stack) > 0 && stack[len(stack)-1].isArr {
+				stack[len(stack)-1].count++
+				if stack[len(stack)-1].count > maxItems {
+					return errors.New("JSON array exceeds maximum allowed length of 1000 items")
+				}
+			}
+		}
+	}
+}
+
+func guardJSONBody(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/v1/") &&
+			(r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodPatch) &&
+			r.Body != nil {
+			raw, err := io.ReadAll(io.LimitReader(r.Body, maxBody+1))
+			if err != nil {
+				http.Error(w, "invalid request body", http.StatusBadRequest)
+				return
+			}
+			if len(raw) > maxBody {
+				w.Header().Set("Content-Type", "application/problem+json")
+				w.WriteHeader(http.StatusRequestEntityTooLarge)
+				_, _ = io.WriteString(w, `{"title":"Request Entity Too Large","status":413,"detail":"request body exceeds 512 KiB limit"}`)
+				return
+			}
+			if err := checkJSONBounds(raw, maxJSONArrayItems, maxJSONDepth); err != nil {
+				w.Header().Set("Content-Type", "application/problem+json")
+				w.WriteHeader(http.StatusUnprocessableEntity)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"title":  "Unprocessable Entity",
+					"status": http.StatusUnprocessableEntity,
+					"detail": err.Error(),
+				})
+				return
+			}
+			r.Body = io.NopCloser(bytes.NewReader(raw))
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func (s *service) person() string {
@@ -399,6 +497,9 @@ func add[I, O any](s *service, op huma.Operation, exposeMCP, readOnly, openWorld
 		if len(args) == 0 || string(args) == "null" {
 			args = json.RawMessage("{}")
 		}
+		if err := checkJSONBounds(args, maxJSONArrayItems, maxJSONDepth); err != nil {
+			return toolError(huma.Error422UnprocessableEntity(err.Error())), nil
+		}
 		var raw any
 		if err := json.Unmarshal(args, &raw); err != nil {
 			return toolError(huma.Error400BadRequest("the arguments are not valid JSON")), nil
@@ -406,7 +507,11 @@ func add[I, O any](s *service, op huma.Operation, exposeMCP, readOnly, openWorld
 		res := &huma.ValidateResult{}
 		huma.Validate(reg, rules, huma.NewPathBuffer(make([]byte, 0, 128), 0), huma.ModeWriteToServer, raw, res)
 		if len(res.Errors) > 0 {
-			se := huma.Error422UnprocessableEntity("validation failed", res.Errors...)
+			errs := res.Errors
+			if len(errs) > maxValidationErrs {
+				errs = errs[:maxValidationErrs]
+			}
+			se := huma.Error422UnprocessableEntity("validation failed", errs...)
 			var m *huma.ErrorModel
 			if errors.As(se, &m) {
 				for _, d := range m.Errors {
@@ -465,9 +570,14 @@ func (s *service) httpError(err error) error {
 	if errors.As(err, &iss) {
 		return huma.Error422UnprocessableEntity(iss.Error())
 	}
+	if errors.Is(err, ss.ErrInvalidInput) {
+		return huma.Error422UnprocessableEntity(err.Error())
+	}
 	var apiErr *ss.APIError
 	if errors.As(err, &apiErr) {
 		switch apiErr.StatusCode {
+		case http.StatusOK:
+			return huma.Error422UnprocessableEntity("Segurança Social rejected the operation")
 		case http.StatusBadRequest:
 			return huma.Error422UnprocessableEntity("Segurança Social rejected request parameters")
 		case http.StatusUnauthorized:
@@ -515,6 +625,9 @@ func scrubMCPErrors(next http.Handler) http.Handler {
 					http.Error(w, "invalid JSON-RPC request", http.StatusBadRequest)
 					return
 				}
+			} else if len(raw) > mcpListenMaxBody && isExactListenRequest(raw) {
+				http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+				return
 			}
 			r.Body = io.NopCloser(bytes.NewReader(raw))
 		}

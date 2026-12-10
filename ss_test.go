@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -322,5 +323,116 @@ func TestClientEndpoints(t *testing.T) {
 	_, err = c.Avisos(ctx, "20000000001")
 	if err == nil || !strings.Contains(err.Error(), "403") || strings.Contains(err.Error(), "supersecret") {
 		t.Fatalf("unexpected API error: %v", err)
+	}
+}
+
+func TestAdversarialRegressions(t *testing.T) {
+	// B1: Verify official OCC / SS labels on all 16 EEAOC remuneration nature codes.
+	wantLabels := map[string]string{
+		"A": "Ajudas de custo e transportes",
+		"B": "Prémios, bónus e outras prestações de caráter mensal",
+		"C": "Comissões",
+		"D": "Compensação por cessação do contrato de trabalho",
+		"F": "Subsídio de férias",
+		"H": "Honorários por acumulação",
+		"I": "Compensação remuneratória do contrato intermitente",
+		"M": "Subsídios de caráter regular mensal",
+		"N": "Subsídio de Natal",
+		"O": "Prémios, bónus e outras prestações de caráter não mensal",
+		"P": "Remuneração base",
+		"R": "Subsídio de refeição",
+		"S": "Trabalho suplementar",
+		"T": "Trabalho noturno",
+		"X": "Subsídios de caráter regular não mensal",
+		"2": "Remunerações referentes a férias pagas e não gozadas por cessação do contrato de trabalho",
+	}
+	for code, want := range wantLabels {
+		if got := ss.NaturezaLabel(code); got != want {
+			t.Errorf("NaturezaLabel(%q) = %q, want %q", code, got, want)
+		}
+	}
+
+	// B3 & SF: >1000 lines, >2 decimals, leading-zero numeroPedido, >12-digit doc ID.
+	wNISS, _ := ss.ParseNISS(testWorkerNISS)
+	tooMany := make([]ss.ValorRemuneracaoAcerto, ss.MaxRemuneracoesBatch+1)
+	if issues := ss.CheckRemuneracoes(testEmployerNISS, tooMany); len(issues) != 1 || issues[0].Code != "SS-VALORES-LIMIT" {
+		t.Fatalf("expected SS-VALORES-LIMIT, got %v", issues)
+	}
+	badDec := []ss.ValorRemuneracaoAcerto{{
+		NISSTrabalhador:     wNISS,
+		AnoMes:              "202601",
+		TipoQualificacao:    ss.QualificacaoTCO,
+		NaturezaRemuneracao: "P",
+		Dias:                30,
+		Valor:               100.123,
+		NumeroPedido:        json.Number("0123"),
+		Acerto:              ss.AcertoNao,
+	}}
+	issues := ss.CheckRemuneracoes(testEmployerNISS, badDec)
+	if len(issues) != 2 {
+		t.Fatalf("expected 2 issues (precision + leading zero), got %v", issues)
+	}
+	if err := ss.ValidateDocumentID("1234567890123"); !errors.Is(err, ss.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for 13-digit ID, got %v", err)
+	}
+
+	// SF: 0-based Pedidos pagination, numeric PedidoResumo.numero, O170 "message",
+	// CI HTTP 200 codigoResultado != "1", and HTTP 201 decode error -> ErrUnknownOutcome.
+	var gotPage string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/eeaoc/pedido/entidade-empregadora/") && strings.HasSuffix(r.URL.Path, "/motivos"):
+			_, _ = w.Write([]byte(`[{"codigoMotivo":"M1","nomeMotivo":"Judicial","descricaoGeralMotivo":"Sentença","numDocumentosAnexar":1,"campos":[],"listaTrabalhadoresAnoMesesNaturezas":[{"nissTrabalhador":11234567892,"anoMes":"202601","natureza":"P"}]}]`))
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/eeaoc/pedido/entidade-empregadora/"):
+			gotPage = r.URL.Query().Get("num-pagina")
+			_, _ = w.Write([]byte(`[{"dataSubmissao":"2026-01-10","motivo":"M1","numero":98765,"estado":"PENDENTE"}]`))
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/comprovativo-confirmacao"):
+			_, _ = w.Write([]byte(`{"message":"OK via message","identificadorFicheiro":"abc.pdf"}`))
+		case r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/ci/documento-pagamento/"):
+			_, _ = w.Write([]byte(`{"codigoResultado":"17","mensagem":"Documento inválido para cancelamento"}`))
+		case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/eeaoc/valores-remuneracao/entidade-empregadora/v2/"):
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`not-valid-json`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	c, err := ss.NewClient(ss.Config{BaseURL: srv.URL, NISS: testEmployerNISS, Password: "p"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+
+	pedidos, err := c.Pedidos(ctx, testEmployerNISS, 0, 20)
+	if err != nil || gotPage != "0" || len(pedidos) != 1 || pedidos[0].Numero != "98765" {
+		t.Fatalf("Pedidos failed: page=%q pedidos=%+v err=%v", gotPage, pedidos, err)
+	}
+	if _, err := c.Pedidos(ctx, testEmployerNISS, 0, 51); !errors.Is(err, ss.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for size=51, got %v", err)
+	}
+	motivos, err := c.MotivosPedido(ctx, testEmployerNISS)
+	if err != nil || len(motivos) != 1 || len(motivos[0].ListaTrabalhadoresAnoMesesNaturezas) != 1 {
+		t.Fatalf("MotivosPedido failed: %+v err=%v", motivos, err)
+	}
+	comp, err := c.ComprovativoConfirmacao(ctx, testEmployerNISS, "202601")
+	if err != nil || comp.Mensagem != "OK via message" {
+		t.Fatalf("ComprovativoConfirmacao failed: %+v err=%v", comp, err)
+	}
+	if _, err := c.CancelarDocumentoPagamento(ctx, "60569111", ""); err == nil {
+		t.Fatal("expected CI HTTP 200 codigoResultado=17 to return error")
+	}
+	_, err = c.EnviarRemuneracoes(ctx, testEmployerNISS, []ss.ValorRemuneracaoAcerto{{
+		NISSTrabalhador:     wNISS,
+		AnoMes:              "202601",
+		TipoQualificacao:    ss.QualificacaoTCO,
+		NaturezaRemuneracao: "P",
+		Dias:                30,
+		Valor:               1000,
+		Acerto:              ss.AcertoNao,
+	}})
+	if !errors.Is(err, ss.ErrUnknownOutcome) {
+		t.Fatalf("expected ErrUnknownOutcome on HTTP 201 decode error, got %v", err)
 	}
 }

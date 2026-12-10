@@ -56,7 +56,7 @@ func runApp(ctx context.Context, log *slog.Logger, args []string, out io.Writer)
 	addr := fs.String("addr", appAddr, "where to listen, on this computer only; when omitted and busy, picks a free port")
 	envName := fs.String("env", string(ss.EnvQuality), "Segurança Social PSi environment: quality (default) or prod")
 	psiURL := fs.String("psi", "", "override Segurança Social PSi REST base URL (e.g. http://127.0.0.1:8081 with ssd fake)")
-	noProbe := fs.Bool("no-probe", false, "skip initial PSi read-only probe when connecting")
+	noProbe := fs.Bool("no-probe", false, "skip initial PSi read-only probe when connecting (testing only: accepts any password without verifying against SS)")
 	noBrowser := fs.Bool("no-browser", false, "do not open the page: print its address only")
 	_ = fs.Parse(args)
 	if fs.NArg() > 0 {
@@ -70,15 +70,10 @@ func runApp(ctx context.Context, log *slog.Logger, args []string, out io.Writer)
 		return &exitError{code: 2, err: fmt.Errorf("unknown --env %q (use quality or prod)", *envName)}
 	}
 	cleanURL := strings.TrimRight(strings.TrimSpace(*psiURL), "/")
-	if cleanURL != "" {
-		if err := checkMCPURL(cleanURL); err != nil {
-			return &exitError{code: 2, err: fmt.Errorf("PSi base URL %q: %w", cleanURL, err)}
-		}
+	if err := validatePSiOverrides(env, cleanURL); err != nil {
+		return &exitError{code: 2, err: err}
 	}
 	custom := cleanURL != ""
-	if env == ss.EnvProd && custom && isLoopbackURL(cleanURL) {
-		return &exitError{code: 2, err: errors.New("refusing to mix --env prod with a loopback --psi override; use --env quality with ssd fake")}
-	}
 	localTest := env != ss.EnvProd && custom && isLoopbackURL(cleanURL)
 	target := string(env)
 	if custom {
@@ -150,7 +145,7 @@ func runApp(ctx context.Context, log *slog.Logger, args []string, out io.Writer)
 
 	show("está aberto", "http://"+at+"/")
 	fmt.Fprint(out, "Para terminar, feche esta janela ou escolha «Terminar o ssd» na página.\n\n")
-	return serveOn(ctx, log, ln, a.local(h))
+	return serveOn(ctx, log, ln, a.local(h), s.waitInFlight)
 }
 
 func secret() string {
@@ -219,7 +214,6 @@ const pagePolicy = "default-src 'none'; script-src 'self'; style-src 'self'; con
 type (
 	openState struct {
 		SSD          string `json:"ssd"`
-		Program      string `json:"program"`
 		Env          string `json:"env"`
 		Target       string `json:"target"`
 		CustomTarget bool   `json:"customTarget"`
@@ -270,7 +264,6 @@ func (a *app) routes() {
 		_, connected := a.s.hasSession()
 		st := openState{
 			SSD:          version(),
-			Program:      program(),
 			Env:          string(a.env),
 			Target:       a.targetLabel,
 			CustomTarget: a.customTarget,
@@ -320,6 +313,9 @@ func (a *app) routes() {
 		return &none{}, nil
 	})
 	add(a.s, op("app-quit", http.MethodPost, "/v1/app/quit"), false, false, false, func(ctx context.Context, _ *none) (*none, error) {
+		if a.s.submissions.sending() {
+			return nil, huma.Error409Conflict("a submission is actively sending to Segurança Social: wait for it to finish before quitting")
+		}
 		a.quit()
 		return &none{}, nil
 	})
@@ -334,7 +330,7 @@ func answer(w http.ResponseWriter, status int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
-func (a *app) waitPenalty(ctx context.Context) {
+func (a *app) waitPenalty() {
 	if a.reentryDelay <= 0 {
 		return
 	}
@@ -342,7 +338,6 @@ func (a *app) waitPenalty(ctx context.Context) {
 	defer t.Stop()
 	select {
 	case <-t.C:
-	case <-ctx.Done():
 	case <-a.ending:
 	}
 }
@@ -451,7 +446,7 @@ func (a *app) connect(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if status == http.StatusForbidden {
-			a.waitPenalty(r.Context())
+			a.waitPenalty()
 		}
 		answer(w, status, refusal{Detail: detail})
 		return
@@ -472,9 +467,10 @@ func (a *app) connect(w http.ResponseWriter, r *http.Request) {
 		_, err := client.DocumentosPagamento(pctx, "")
 		cancel()
 		var apiErr *ss.APIError
-		// CI-O082 returns 404 "Pesquisa sem resultados" when authenticated with no active payment documents.
-		if err != nil && (!errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusNotFound) {
-			a.waitPenalty(r.Context())
+		// CI-O082 returns 404 with codigoResultado="4" ("Pesquisa sem resultados") when authenticated with no active payment documents.
+		// Reject generic 404s from misconfigured paths or proxies.
+		if err != nil && (!errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusNotFound || apiErr.CodigoResultado != "4") {
+			a.waitPenalty()
 			answer(w, http.StatusUnauthorized, refusal{Detail: "a Segurança Social Direta recusou as credenciais ou não respondeu"})
 			return
 		}
@@ -483,7 +479,7 @@ func (a *app) connect(w http.ResponseWriter, r *http.Request) {
 	tok, status, detail := a.s.activateSession(client, in.NISS, in.Password)
 	if status != http.StatusOK {
 		if status == http.StatusForbidden {
-			a.waitPenalty(r.Context())
+			a.waitPenalty()
 		}
 		answer(w, status, refusal{Detail: detail})
 		return

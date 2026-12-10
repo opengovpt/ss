@@ -25,7 +25,6 @@ func (s *service) registerRoutes() {
 	offlineTags := []string{"Offline Validation"}
 	sccTags := []string{"EEAOC (Simplificação Ciclo Contributivo)"}
 	ciTags := []string{"CI (Conta Corrente e Pagamentos)"}
-	ascdTags := []string{"ASCD (Situação Contributiva)"}
 	qlfTags := []string{"QLF (Vínculos e Remunerações Permanentes)"}
 
 	// ---- Offline validation tools (no SS session required) ----
@@ -120,42 +119,6 @@ func (s *service) registerRoutes() {
 			out.Body.Ambitos[a] = ss.AmbitoLabel(a)
 		}
 		return out, nil
-	})
-
-	// ---- ASCD ----
-
-	type scIn struct {
-		Body struct {
-			NISSSolicitante string `json:"nissSolicitante,omitempty" doc:"Requester NISS (defaults to active session NISS)."`
-			NISSSolicitado  string `json:"nissSolicitado" doc:"11-digit NISS whose contributory situation is checked."`
-		}
-	}
-	type scOut struct {
-		Body ss.SituacaoContributivaResponse
-	}
-	add(s, huma.Operation{
-		OperationID: "check-situacao-contributiva",
-		Method:      http.MethodPost,
-		Path:        "/v1/ss/situacao-contributiva",
-		Tags:        ascdTags,
-		Summary:     "Check whether a taxpayer's contributory situation is regularized (ASCD-O113)",
-	}, true, true, true, func(ctx context.Context, in *scIn) (*scOut, error) {
-		c, sessNISS, err := s.activeClient()
-		if err != nil {
-			return nil, err
-		}
-		sol, err := s.resolveNISSEE(in.Body.NISSSolicitante, sessNISS)
-		if err != nil {
-			return nil, err
-		}
-		if err := ss.ValidateNISS(in.Body.NISSSolicitado); err != nil {
-			return nil, huma.Error422UnprocessableEntity("invalid nissSolicitado: " + err.Error())
-		}
-		res, err := c.SituacaoContributiva(ctx, sol, in.Body.NISSSolicitado)
-		if err != nil {
-			return nil, err
-		}
-		return &scOut{Body: *res}, nil
 	})
 
 	// ---- EEAOC Reads ----

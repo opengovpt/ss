@@ -2,7 +2,18 @@ package ss
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+)
+
+var (
+	// ErrInvalidInput indicates a caller-supplied argument failed local validation
+	// before any network request was sent to Segurança Social.
+	ErrInvalidInput = errors.New("ss: invalid input")
+	// ErrUnknownOutcome indicates a request was sent to Segurança Social and may have
+	// been accepted (e.g. HTTP 2xx with an undecodable response body), so callers
+	// must verify status in Segurança Social Direta before retrying.
+	ErrUnknownOutcome = errors.New("ss: outcome unknown after transmission")
 )
 
 // Issue describes a local pre-submission validation finding.
@@ -312,6 +323,25 @@ type ComprovativoConfirmacao struct {
 	IdentificadorFicheiro string `json:"identificadorFicheiro"`
 }
 
+// UnmarshalJSON accepts both "mensagem" (schema) and "message" (Swagger example).
+func (c *ComprovativoConfirmacao) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		Mensagem              string `json:"mensagem"`
+		Message               string `json:"message"`
+		IdentificadorFicheiro string `json:"identificadorFicheiro"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	c.IdentificadorFicheiro = raw.IdentificadorFicheiro
+	if raw.Mensagem != "" {
+		c.Mensagem = raw.Mensagem
+	} else {
+		c.Mensagem = raw.Message
+	}
+	return nil
+}
+
 // MotivoPedidoCampo describes a required/optional field on a late-submission request motive.
 type MotivoPedidoCampo struct {
 	CodigoCampo string `json:"codigoCampo"`
@@ -320,14 +350,22 @@ type MotivoPedidoCampo struct {
 	TipoCampo   string `json:"tipoCampo"`
 }
 
+// MotivoTrabalhadorNatureza describes a worker/period/nature entry on a request motive.
+type MotivoTrabalhadorNatureza struct {
+	NISSTrabalhador int64  `json:"nissTrabalhador"`
+	AnoMes          string `json:"anoMes"`
+	Natureza        string `json:"natureza"`
+}
+
 // MotivoPedido is returned in a slice by EEAO-O062.
 type MotivoPedido struct {
-	CodigoMotivo             string              `json:"codigoMotivo"`
-	NomeMotivo               string              `json:"nomeMotivo"`
-	DescricaoGeralMotivo     string              `json:"descricaoGeralMotivo"`
-	DescricaoFicheirosMotivo string              `json:"descricaoFicheirosMotivo,omitempty"`
-	NumDocumentosAnexar      int                 `json:"numDocumentosAnexar"`
-	Campos                   []MotivoPedidoCampo `json:"campos"`
+	CodigoMotivo                        string                      `json:"codigoMotivo"`
+	NomeMotivo                          string                      `json:"nomeMotivo"`
+	DescricaoGeralMotivo                string                      `json:"descricaoGeralMotivo"`
+	DescricaoFicheirosMotivo            string                      `json:"descricaoFicheirosMotivo,omitempty"`
+	NumDocumentosAnexar                 int                         `json:"numDocumentosAnexar"`
+	Campos                              []MotivoPedidoCampo         `json:"campos"`
+	ListaTrabalhadoresAnoMesesNaturezas []MotivoTrabalhadorNatureza `json:"listaTrabalhadoresAnoMesesNaturezas,omitempty"`
 }
 
 // PedidoResumo is returned in a slice by EEAO-O075.
@@ -336,6 +374,35 @@ type PedidoResumo struct {
 	Motivo        string `json:"motivo"`
 	Numero        string `json:"numero"`
 	Estado        string `json:"estado"`
+}
+
+// UnmarshalJSON accepts "numero" as either a JSON string or JSON number (as in the OpenAPI example).
+func (p *PedidoResumo) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		DataSubmissao string          `json:"dataSubmissao"`
+		Motivo        string          `json:"motivo"`
+		Numero        json.RawMessage `json:"numero"`
+		Estado        string          `json:"estado"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	p.DataSubmissao = raw.DataSubmissao
+	p.Motivo = raw.Motivo
+	p.Estado = raw.Estado
+	if len(raw.Numero) > 0 && string(raw.Numero) != "null" {
+		var s string
+		if err := json.Unmarshal(raw.Numero, &s); err == nil {
+			p.Numero = s
+		} else {
+			var n json.Number
+			if err := json.Unmarshal(raw.Numero, &n); err != nil {
+				return fmt.Errorf("numero: %w", err)
+			}
+			p.Numero = n.String()
+		}
+	}
+	return nil
 }
 
 // CriarPedidoRequest is sent to EEAO-O063.

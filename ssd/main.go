@@ -17,6 +17,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -124,7 +125,7 @@ func isProdPSiURL(raw string) bool {
 	if err != nil {
 		return false
 	}
-	return strings.EqualFold(u.Hostname(), "app.seg-social.pt")
+	return strings.EqualFold(strings.TrimRight(u.Hostname(), "."), "app.seg-social.pt")
 }
 
 func isQualityPSiURL(raw string) bool {
@@ -132,7 +133,7 @@ func isQualityPSiURL(raw string) bool {
 	if err != nil {
 		return false
 	}
-	return strings.EqualFold(u.Hostname(), "extwww.seg-social.pt")
+	return strings.EqualFold(strings.TrimRight(u.Hostname(), "."), "extwww.seg-social.pt")
 }
 
 func validatePSiOverrides(env ss.Env, cleanURL string) error {
@@ -152,6 +153,15 @@ func validatePSiOverrides(env ss.Env, cleanURL string) error {
 }
 
 func readSecretFile(path string) (string, error) {
+	if runtime.GOOS != "windows" {
+		fi, err := os.Stat(path)
+		if err != nil {
+			return "", err
+		}
+		if fi.Mode().Perm()&0o077 != 0 {
+			return "", fmt.Errorf("secret file %q must not be group/world accessible (chmod 0600)", path)
+		}
+	}
 	b, err := os.ReadFile(path)
 	if err != nil {
 		return "", err
@@ -281,10 +291,11 @@ func runFake(ctx context.Context, log *slog.Logger, args []string) error {
 
 func withWriteDeadlines(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Apply a 60s write deadline on normal endpoints while leaving long-lived MCP SSE streams unbounded.
+		// Apply a 75s write deadline on normal endpoints while leaving long-lived MCP SSE streams unbounded.
 		if !(r.URL.Path == "/mcp" && (r.Method == http.MethodGet || r.Header.Get("Mcp-Method") == "subscriptions/listen")) {
 			rc := http.NewResponseController(w)
 			_ = rc.SetWriteDeadline(time.Now().Add(submitTimeout + 15*time.Second))
+			defer func() { _ = rc.SetWriteDeadline(time.Time{}) }()
 		}
 		next.ServeHTTP(w, r)
 	})
@@ -302,7 +313,7 @@ func serveOn(ctx context.Context, log *slog.Logger, ln net.Listener, h http.Hand
 	go func() {
 		defer close(done)
 		<-ctx.Done()
-		shut, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		shut, cancel := context.WithTimeout(context.Background(), submitTimeout+5*time.Second)
 		defer cancel()
 		_ = srv.Shutdown(shut)
 		if waitInFlight != nil {

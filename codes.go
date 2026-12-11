@@ -4,8 +4,8 @@ package ss
 const (
 	QualificacaoMOE  = "MOE"  // Membros de Órgãos Estatutários
 	QualificacaoTCO  = "TCO"  // Trabalhadores por Conta de Outrem
-	QualificacaoARM  = "ARM"  // Acumulação / Regimes especiais (armadores / pescadores)
-	QualificacaoDPEE = "DPEE" // Dirigentes / Pessoal equiparado EE
+	QualificacaoARM  = "ARM"  // Armador
+	QualificacaoDPEE = "DPEE" // Docente Proprietário de Estabelecimento de Ensino
 )
 
 var validQualificacoes = map[string]bool{

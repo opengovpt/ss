@@ -386,7 +386,7 @@ func CheckRemuneracoesPermanentes(req ComunicarRemuneracoesPermanentesRequest) [
 }
 
 func isValidEuroAmount(v float64) bool {
-	if math.IsNaN(v) || math.IsInf(v, 0) || math.Abs(v) > 1e12 {
+	if math.IsNaN(v) || math.IsInf(v, 0) || math.Abs(v) > 1e8 {
 		return false
 	}
 	scaled := v * 100

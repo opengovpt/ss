@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -28,6 +29,7 @@ const (
 // Submission is a validated mutating Segurança Social PSi request waiting in memory
 // for explicit human approval.
 type Submission struct {
+	Seq         uint64    `json:"seq"`
 	ID          string    `json:"id"`
 	Operation   string    `json:"operation"`
 	Environment string    `json:"environment"`
@@ -50,9 +52,10 @@ type submissionEntry struct {
 }
 
 type submissionStore struct {
-	mu  sync.Mutex
-	m   map[string]*submissionEntry
-	ttl time.Duration
+	mu      sync.Mutex
+	nextSeq uint64
+	m       map[string]*submissionEntry
+	ttl     time.Duration
 }
 
 func newSubmissionStore() *submissionStore {
@@ -103,6 +106,8 @@ func (st *submissionStore) add(op, env, summary string, payload []byte, send sen
 	if totalBytes+int64(len(e.payload)) > maxStoredPayloadBytes {
 		return Submission{}, huma.Error429TooManyRequests("pending submission memory limit (16 MiB) reached; confirm or cancel existing previews first")
 	}
+	st.nextSeq++
+	e.Seq = st.nextSeq
 	st.m[id] = e
 	return e.Submission, nil
 }
@@ -131,10 +136,7 @@ func (st *submissionStore) list() []Submission {
 		out = append(out, e.Submission)
 	}
 	slices.SortFunc(out, func(a, b Submission) int {
-		if c := a.Expires.Compare(b.Expires); c != 0 {
-			return c
-		}
-		return strings.Compare(a.ID, b.ID)
+		return cmp.Compare(a.Seq, b.Seq)
 	})
 	return out
 }
@@ -207,7 +209,7 @@ func (st *submissionStore) clearAllNonSending() int {
 	return n
 }
 
-func (st *submissionStore) take(id string) (*submissionEntry, error) {
+func (st *submissionStore) take(id, expectedSHA256 string) (*submissionEntry, error) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	st.sweepLocked()
@@ -217,6 +219,9 @@ func (st *submissionStore) take(id string) (*submissionEntry, error) {
 	}
 	if e.Status != "pending" {
 		return nil, huma.Error409Conflict("this submission is " + e.Status + "; a submission can only be confirmed once")
+	}
+	if expectedSHA256 != "" && e.SHA256 != expectedSHA256 {
+		return nil, huma.Error409Conflict("submission SHA-256 does not match expected digest")
 	}
 	e.Status = "sending"
 	cp := *e
@@ -253,6 +258,7 @@ func (st *submissionStore) finish(id string, res any, err error) Submission {
 		return Submission{ID: id, Status: "unknown", Error: "submission expired while sending; check Segurança Social Direta before retrying"}
 	}
 	e.payload = nil
+	e.send = nil
 	e.PayloadURL = ""
 	e.Expires = time.Now().Add(st.ttl).UTC().Truncate(time.Second)
 	if err != nil {
@@ -468,7 +474,7 @@ func (s *service) registerSubmissions() {
 		Summary:     "Prepare requesting a contributory situation declaration/certificate (ASCD-O113) for human confirmation",
 	}, true, false, false, func(ctx context.Context, in *prepSCIn) (*submissionOut, error) {
 		sessNISS, _ := s.hasSession()
-		sol, err := s.resolveNISSEE(in.Body.NISSSolicitante, sessNISS)
+		sol, err := s.resolveNISSField("nissSolicitante", in.Body.NISSSolicitante, sessNISS)
 		if err != nil {
 			return nil, err
 		}
@@ -538,16 +544,10 @@ func (s *service) registerSubmissions() {
 		Summary:     "Confirm and transmit a prepared submission to Segurança Social (approver token only)",
 		Metadata:    map[string]any{approveMeta: true},
 	}, false, false, true, func(ctx context.Context, in *confirmIn) (*submissionOut, error) {
-		if in.SHA256 != "" {
-			e, err := s.submissions.get(in.ID)
-			if err != nil {
-				return nil, err
-			}
-			if e.SHA256 != in.SHA256 {
-				return nil, huma.Error409Conflict("submission SHA-256 does not match expected digest")
-			}
+		if s.appMode && in.SHA256 == "" {
+			return nil, huma.Error409Conflict("submission sha256 query parameter is required in app mode")
 		}
-		client, entry, err := s.beginConfirm(in.ID)
+		client, entry, err := s.beginConfirm(in.ID, in.SHA256)
 		if err != nil {
 			return nil, err
 		}

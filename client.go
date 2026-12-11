@@ -94,14 +94,22 @@ func NewClient(cfg Config) (*Client, error) {
 		cleanNISS = strings.TrimSpace(cfg.NISS)
 	}
 
-	hc := cfg.HTTPClient
-	if hc == nil {
+	var hc *http.Client
+	if cfg.HTTPClient == nil {
 		hc = &http.Client{
 			Timeout: 30 * time.Second,
 			CheckRedirect: func(*http.Request, []*http.Request) error {
 				return http.ErrUseLastResponse
 			},
 		}
+	} else {
+		cp := *cfg.HTTPClient
+		if cp.CheckRedirect == nil {
+			cp.CheckRedirect = func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			}
+		}
+		hc = &cp
 	}
 
 	return &Client{
@@ -114,6 +122,7 @@ func NewClient(cfg Config) (*Client, error) {
 }
 
 func isLoopbackHost(host string) bool {
+	host = strings.TrimRight(host, ".")
 	if strings.EqualFold(host, "localhost") {
 		return true
 	}
@@ -534,6 +543,11 @@ func (c *Client) CriarPedido(ctx context.Context, nissEE string, req CriarPedido
 	if err != nil {
 		return nil, fmt.Errorf("nissEE: %w", err)
 	}
+	if req.NISSEntrega != 0 {
+		if _, err := FormatNISS(req.NISSEntrega); err != nil {
+			return nil, fmt.Errorf("nissEntrega: %w", err)
+		}
+	}
 	if strings.TrimSpace(req.CodigoMotivo) == "" {
 		return nil, invalidInput("codigoMotivo is required")
 	}
@@ -551,8 +565,8 @@ func (c *Client) CriarPedido(ctx context.Context, nissEE string, req CriarPedido
 // ---------- CI (Conta Corrente e Documentos de Pagamento) ----------
 
 func checkCIResult(code, msg string, allowed ...string) error {
-	if code == "" {
-		return nil
+	if strings.TrimSpace(code) == "" {
+		return fmt.Errorf("%w: Segurança Social CI returned HTTP 200 without codigoResultado", ErrUnknownOutcome)
 	}
 	for _, ok := range allowed {
 		if code == ok {
@@ -710,6 +724,12 @@ func (c *Client) ConsultarRemuneracoesPermanentes(ctx context.Context, req Consu
 		if err := ValidateISODate(req.DataFim); err != nil {
 			return nil, fmt.Errorf("dataFim: %w", err)
 		}
+	}
+	if req.NumeroPagina < 0 {
+		return nil, invalidInput("numeroPagina must be >= 0")
+	}
+	if req.NumeroRegistos < 0 {
+		return nil, invalidInput("numeroRegistos must be >= 0")
 	}
 	var out RemuneracoesPermanentesResponse
 	if err := c.doJSON(ctx, http.MethodPost, "/qlf/tco/remuneracoes/permanentes/trabalhadores", nil, req, &out); err != nil {

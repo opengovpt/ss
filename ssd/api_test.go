@@ -361,13 +361,175 @@ func TestAdversarialDaemonFixes(t *testing.T) {
 		t.Fatal("expected 3rd 6 MiB payload to be refused over 16 MiB cap")
 	}
 
-	// Secret file helper trims trailing CRLF.
+	// Secret file helper trims trailing CRLF and rejects group/world-readable files on Unix.
 	sf := filepath.Join(t.TempDir(), "sec")
 	if err := os.WriteFile(sf, []byte(testReader+"\r\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if got, err := readSecretFile(sf); err != nil || got != testReader {
 		t.Fatalf("readSecretFile got %q err=%v", got, err)
+	}
+	badSF := filepath.Join(t.TempDir(), "sec-world")
+	if err := os.WriteFile(badSF, []byte(testReader+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readSecretFile(badSF); err == nil {
+		t.Fatal("expected readSecretFile to reject 0644 file")
+	}
+}
+
+func TestRound2HardeningDaemon(t *testing.T) {
+	// SF1: Monotonic Seq ordering guarantees FIFO even for rapid same-second additions and after finish().
+	store := newSubmissionStore()
+	var ids []string
+	for i := 0; i < 20; i++ {
+		sub, err := store.add("op", "quality", "s", []byte(`{"n":1}`), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sub.Seq != uint64(i+1) {
+			t.Fatalf("expected Seq=%d, got %d", i+1, sub.Seq)
+		}
+		ids = append(ids, sub.ID)
+	}
+	list := store.list()
+	for i, sub := range list {
+		if sub.ID != ids[i] {
+			t.Fatalf("FIFO order broken at index %d: got %s want %s", i, sub.ID, ids[i])
+		}
+	}
+	// Finish first item -> must keep its Seq (and clear send func) without jumping order.
+	if _, err := store.take(ids[0], ""); err != nil {
+		t.Fatal(err)
+	}
+	store.finish(ids[0], map[string]any{"ok": true}, nil)
+	list2 := store.list()
+	if list2[0].ID != ids[0] || list2[0].Seq != 1 {
+		t.Fatalf("finish() altered submission order: first=%+v", list2[0])
+	}
+
+	// SF1: appMode requires ?sha256= on /confirm.
+	psi := httptest.NewServer(fake.New(testNISS, "secretpass").Handler())
+	defer psi.Close()
+	c, err := ss.NewClient(ss.Config{BaseURL: psi.URL, NISS: testNISS, Password: "secretpass"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, appH := newServiceWithOpts(c, ss.EnvQuality, testNISS, testReader, testAppr, true, slog.New(slog.DiscardHandler))
+	appTS := httptest.NewServer(appH)
+	defer appTS.Close()
+
+	// SF4: Raw JSON integer numeroPedido (12345) must pass BOTH REST and MCP validation!
+	intNumBody := `{"valores":[{"nissTrabalhador":11234567892,"anoMes":"202601","tipoQualificacao":"TCO","naturezaRemuneracao":"P","dias":30,"valor":1500,"numeroPedido":12345,"acerto":"NAO"}]}`
+	req, _ := http.NewRequest(http.MethodPost, appTS.URL+"/v1/ss/prepare-remuneracoes", strings.NewReader(intNumBody))
+	req.Header.Set("Authorization", "Bearer "+testReader)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sub Submission
+	bodyBytes, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("REST integer numeroPedido failed (%d): %s", resp.StatusCode, bodyBytes)
+	}
+	_ = json.Unmarshal(bodyBytes, &sub)
+
+	// Confirm without ?sha256= in appMode must return 409.
+	noShaReq, _ := http.NewRequest(http.MethodPost, appTS.URL+sub.ConfirmURL, nil)
+	noShaReq.Header.Set("Authorization", "Bearer "+testAppr)
+	noShaResp, err := http.DefaultClient.Do(noShaReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	noShaResp.Body.Close()
+	if noShaResp.StatusCode != http.StatusConflict {
+		t.Fatalf("appMode confirm without sha256 want 409, got %d", noShaResp.StatusCode)
+	}
+
+	// Confirm WITH ?sha256= succeeds.
+	okReq, _ := http.NewRequest(http.MethodPost, appTS.URL+sub.ConfirmURL+"?sha256="+sub.SHA256, nil)
+	okReq.Header.Set("Authorization", "Bearer "+testAppr)
+	okResp, err := http.DefaultClient.Do(okReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sent Submission
+	_ = json.NewDecoder(okResp.Body).Decode(&sent)
+	okResp.Body.Close()
+	if okResp.StatusCode != http.StatusOK || sent.Status != "sent" {
+		t.Fatalf("appMode confirm with sha256 failed: %d %+v", okResp.StatusCode, sent)
+	}
+
+	// SF4: MCP also accepts integer numeroPedido AND rejects float numeroPedido.
+	ctx := context.Background()
+	mc := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "1"}, nil)
+	cs, err := mc.Connect(ctx, &mcp.StreamableClientTransport{
+		Endpoint: appTS.URL + "/mcp",
+		HTTPClient: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			r = r.Clone(r.Context())
+			r.Header.Set("Authorization", "Bearer "+testReader)
+			return http.DefaultTransport.RoundTrip(r)
+		})},
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cs.Close()
+
+	resInt, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name: "ss_validate_remuneracoes",
+		Arguments: map[string]any{
+			"nissEE": testNISS,
+			"valores": []map[string]any{{
+				"nissTrabalhador":     11234567892,
+				"anoMes":              "202601",
+				"tipoQualificacao":    "TCO",
+				"naturezaRemuneracao": "P",
+				"dias":                30,
+				"valor":               1500,
+				"numeroPedido":        12345,
+				"acerto":              "NAO",
+			}},
+		},
+	})
+	if err != nil || resInt.IsError {
+		t.Fatalf("MCP integer numeroPedido failed: res=%+v err=%v", resInt, err)
+	}
+
+	resFloat, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name: "ss_validate_remuneracoes",
+		Arguments: map[string]any{
+			"nissEE": testNISS,
+			"valores": []map[string]any{{
+				"nissTrabalhador":     11234567892,
+				"anoMes":              "202601",
+				"tipoQualificacao":    "TCO",
+				"naturezaRemuneracao": "P",
+				"dias":                30,
+				"valor":               1500,
+				"numeroPedido":        12.5,
+				"acerto":              "NAO",
+			}},
+		},
+	})
+	if err != nil || !resFloat.IsError {
+		t.Fatalf("MCP float numeroPedido should fail validation: res=%+v err=%v", resFloat, err)
+	}
+
+	// Nit: prepare-situacao-contributiva invalid nissSolicitante reports nissSolicitante (not nissEE).
+	badSolReq, _ := http.NewRequest(http.MethodPost, appTS.URL+"/v1/ss/prepare-situacao-contributiva", strings.NewReader(`{"nissSolicitante":"bad","nissSolicitado":"11234567892"}`))
+	badSolReq.Header.Set("Authorization", "Bearer "+testReader)
+	badSolReq.Header.Set("Content-Type", "application/json")
+	badSolResp, err := http.DefaultClient.Do(badSolReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	badSolBody, _ := io.ReadAll(badSolResp.Body)
+	badSolResp.Body.Close()
+	if badSolResp.StatusCode != http.StatusUnprocessableEntity || !strings.Contains(string(badSolBody), "nissSolicitante") {
+		t.Fatalf("expected 422 mentioning nissSolicitante, got %d: %s", badSolResp.StatusCode, badSolBody)
 	}
 }
 

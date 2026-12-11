@@ -155,6 +155,7 @@ func secret() string {
 }
 
 func loopback(host string) bool {
+	host = strings.TrimRight(host, ".")
 	if strings.EqualFold(host, "localhost") {
 		return true
 	}

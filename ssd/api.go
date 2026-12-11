@@ -109,12 +109,27 @@ func newService(client *ss.Client, env ss.Env, defaultNISS, reader, approver str
 	return newServiceWithOpts(client, env, defaultNISS, reader, approver, false, log)
 }
 
+type jsonNumberSchema string
+
+func (jsonNumberSchema) Schema(_ huma.Registry) *huma.Schema {
+	minZero := 0.0
+	s := &huma.Schema{
+		OneOf: []*huma.Schema{
+			{Type: huma.TypeInteger, Minimum: &minZero},
+			{Type: huma.TypeString},
+		},
+	}
+	s.PrecomputeMessages()
+	return s
+}
+
 func newServiceWithOpts(client *ss.Client, env ss.Env, defaultNISS, reader, approver string, appMode bool, log *slog.Logger) (*service, http.Handler) {
 	mux := http.NewServeMux()
 	cfg := huma.DefaultConfig("ssd", version())
 	if appMode {
 		cfg.DocsPath = ""
 	}
+	cfg.Components.Schemas.RegisterTypeAlias(reflect.TypeFor[json.Number](), reflect.TypeFor[jsonNumberSchema]())
 	cfg.Info.Description = "HTTP API (OpenAPI) and MCP server for Portugal's Segurança Social Direta PSi REST APIs (EEAOC Simplificação do Ciclo Contributivo DL 127/2025, CI Conta Corrente, QLF Vínculos, ASCD). Offline validation and PSi read queries answer directly; every write to Segurança Social requires human confirmation with the separate approver token."
 	cfg.Components.SecuritySchemes = map[string]*huma.SecurityScheme{
 		"bearer": {Type: "http", Scheme: "bearer"},
@@ -352,7 +367,7 @@ func (s *service) addPrepared(op, summary string, payload []byte, send sendFunc)
 	return s.submissions.add(op, env, summary, payload, send)
 }
 
-func (s *service) beginConfirm(id string) (*ss.Client, *submissionEntry, error) {
+func (s *service) beginConfirm(id, expectedSHA256 string) (*ss.Client, *submissionEntry, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if s.client == nil {
@@ -361,7 +376,7 @@ func (s *service) beginConfirm(id string) (*ss.Client, *submissionEntry, error) 
 		}
 		return nil, nil, huma.Error409Conflict("ssd is running in offline mode with no Segurança Social credentials configured")
 	}
-	e, err := s.submissions.take(id)
+	e, err := s.submissions.take(id, expectedSHA256)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -430,6 +445,10 @@ func (r *statusRecorder) Flush() {
 	if f, ok := r.ResponseWriter.(http.Flusher); ok {
 		f.Flush()
 	}
+}
+
+func (r *statusRecorder) Unwrap() http.ResponseWriter {
+	return r.ResponseWriter
 }
 
 func bearerToken(hdr string) string {
@@ -729,6 +748,10 @@ func (sw *mcpScrubWriter) Flush() {
 			f.Flush()
 		}
 	}
+}
+
+func (sw *mcpScrubWriter) Unwrap() http.ResponseWriter {
+	return sw.dst
 }
 
 func (sw *mcpScrubWriter) finish() {

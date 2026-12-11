@@ -173,23 +173,27 @@ func TestProdRefusesLoopbackOverride(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected --env prod with loopback --psi to be refused")
 	}
-	// SF: --env quality must refuse production host app.seg-social.pt.
-	err = runApp(context.Background(), slog.New(slog.DiscardHandler), []string{
-		"--env", "quality",
-		"--psi", "https://app.seg-social.pt/ptss/rest",
-		"--no-browser",
-	}, io.Discard)
-	if err == nil {
-		t.Fatal("expected --env quality with app.seg-social.pt to be refused")
+	// SF: --env quality must refuse production host app.seg-social.pt (with or without trailing dot).
+	for _, u := range []string{"https://app.seg-social.pt/ptss/rest", "https://app.seg-social.pt./ptss/rest"} {
+		err = runApp(context.Background(), slog.New(slog.DiscardHandler), []string{
+			"--env", "quality",
+			"--psi", u,
+			"--no-browser",
+		}, io.Discard)
+		if err == nil {
+			t.Fatalf("expected --env quality with %s to be refused", u)
+		}
 	}
-	// SF: --env prod must refuse quality host extwww.seg-social.pt.
-	err = runApp(context.Background(), slog.New(slog.DiscardHandler), []string{
-		"--env", "prod",
-		"--psi", "https://extwww.seg-social.pt/ptss/rest",
-		"--no-browser",
-	}, io.Discard)
-	if err == nil {
-		t.Fatal("expected --env prod with extwww.seg-social.pt to be refused")
+	// SF: --env prod must refuse quality host extwww.seg-social.pt and loopback (with or without trailing dot).
+	for _, u := range []string{"https://extwww.seg-social.pt/ptss/rest", "https://extwww.seg-social.pt./ptss/rest", "https://localhost.:8443"} {
+		err = runApp(context.Background(), slog.New(slog.DiscardHandler), []string{
+			"--env", "prod",
+			"--psi", u,
+			"--no-browser",
+		}, io.Discard)
+		if err == nil {
+			t.Fatalf("expected --env prod with %s to be refused", u)
+		}
 	}
 }
 

@@ -4,6 +4,7 @@
   let approverToken = '';
   let stateInfo = null;
   let pollTimer = null;
+  let payloadReqSeq = 0;
 
   const $ = (id) => document.getElementById(id);
 
@@ -172,6 +173,13 @@
         ? 'Confirmar envio (Produção)'
         : 'Confirmar e enviar';
       okBtn.addEventListener('click', async () => {
+        const shaShort = (s.sha256 || '').slice(0, 16);
+        const promptText = s.environment === 'prod'
+          ? 'ATENÇÃO — PRODUÇÃO (Segurança Social Direta):\n\n' + (s.summary || s.operation) + '\nOperação: ' + s.operation + '\nSHA-256: ' + shaShort + '…\n\nConfirmar envio real?'
+          : 'Confirmar envio (' + s.environment + '):\n\n' + (s.summary || s.operation) + '\nOperação: ' + s.operation + '\nSHA-256: ' + shaShort + '…';
+        if (!window.confirm(promptText)) {
+          return;
+        }
         okBtn.disabled = true;
         showSessionError('');
         try {
@@ -208,15 +216,29 @@
   }
 
   async function openPayload(s) {
-    const resp = await fetch(s.payloadUrl, {
-      headers: { 'Authorization': 'Bearer ' + approverToken },
-      cache: 'no-store',
-    });
-    const text = await resp.text();
-    $('payload-title').textContent = s.operation + ' · ' + s.id;
-    $('payload-sha').textContent = 'SHA-256: ' + s.sha256;
-    $('payload-body').textContent = text;
-    $('payload-dialog').showModal();
+    const reqSeq = ++payloadReqSeq;
+    try {
+      const resp = await fetch(s.payloadUrl, {
+        headers: { 'Authorization': 'Bearer ' + approverToken },
+        cache: 'no-store',
+      });
+      const text = await resp.text();
+      if (reqSeq !== payloadReqSeq) {
+        return;
+      }
+      if (!resp.ok) {
+        showSessionError(text || ('Erro HTTP ' + resp.status));
+        return;
+      }
+      $('payload-title').textContent = s.operation + ' · ' + s.id;
+      $('payload-sha').textContent = 'SHA-256: ' + s.sha256;
+      $('payload-body').textContent = text;
+      $('payload-dialog').showModal();
+    } catch (err) {
+      if (reqSeq === payloadReqSeq) {
+        showSessionError(err.message || 'Erro ao carregar o JSON');
+      }
+    }
   }
 
   async function refreshSession() {

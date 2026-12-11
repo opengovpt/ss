@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/opengovpt/ss"
 )
@@ -434,5 +435,95 @@ func TestAdversarialRegressions(t *testing.T) {
 	}})
 	if !errors.Is(err, ss.ErrUnknownOutcome) {
 		t.Fatalf("expected ErrUnknownOutcome on HTTP 201 decode error, got %v", err)
+	}
+}
+
+func TestRound2HardeningFixes(t *testing.T) {
+	// SF3: Empty codigoResultado on HTTP 200 CI response must return ErrUnknownOutcome (not nil).
+	// Nit: Custom HTTPClient with CheckRedirect == nil must still refuse redirects.
+	// Nit: CriarPedidoResponse accepts numeric numeroPedido; CriarPedido validates NISSEntrega;
+	// ConsultarRemuneracoesPermanentes rejects negative pagination.
+	redirectHits := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/ci/documento-pagamento/consulta":
+			_, _ = w.Write([]byte(`{}`))
+		case r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/ci/documento-pagamento/"):
+			_, _ = w.Write([]byte(`{"codigoResultado":"","mensagem":""}`))
+		case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/eeaoc/pedido/entidade-empregadora/"):
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"numeroPedido":54321,"dataExpiracao":"2026-03-01"}`))
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/eeaoc/avisos/"):
+			redirectHits++
+			http.Redirect(w, r, "/redirected", http.StatusFound)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	customHC := &http.Client{Timeout: 5 * time.Second}
+	c, err := ss.NewClient(ss.Config{
+		BaseURL:    srv.URL,
+		NISS:       testEmployerNISS,
+		Password:   "p",
+		HTTPClient: customHC,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if customHC.CheckRedirect != nil {
+		t.Fatal("NewClient must not mutate caller's HTTPClient in place")
+	}
+
+	ctx := context.Background()
+	if _, err := c.DocumentosPagamento(ctx, ""); !errors.Is(err, ss.ErrUnknownOutcome) {
+		t.Fatalf("empty CI JSON {} must return ErrUnknownOutcome, got %v", err)
+	}
+	if _, err := c.CancelarDocumentoPagamento(ctx, "60569111", ""); !errors.Is(err, ss.ErrUnknownOutcome) {
+		t.Fatalf("empty codigoResultado on cancel must return ErrUnknownOutcome, got %v", err)
+	}
+	// Custom HTTPClient without CheckRedirect must refuse 302 redirect (no auto-follow).
+	if _, err := c.Avisos(ctx, testEmployerNISS); err == nil {
+		t.Fatal("expected 302 redirect to fail rather than follow")
+	} else if redirectHits != 1 {
+		t.Fatalf("expected 1 hit (no redirect follow), got %d", redirectHits)
+	}
+	// Numeric numeroPedido in CriarPedidoResponse decodes cleanly.
+	cr, err := c.CriarPedido(ctx, testEmployerNISS, ss.CriarPedidoRequest{CodigoMotivo: "M01"})
+	if err != nil || cr.NumeroPedido != "54321" {
+		t.Fatalf("CriarPedido numeric numeroPedido failed: %+v err=%v", cr, err)
+	}
+	// Invalid optional NISSEntrega rejected.
+	if _, err := c.CriarPedido(ctx, testEmployerNISS, ss.CriarPedidoRequest{NISSEntrega: 123, CodigoMotivo: "M01"}); !errors.Is(err, ss.ErrInvalidInput) {
+		t.Fatalf("invalid NISSEntrega want ErrInvalidInput, got %v", err)
+	}
+	// Negative pagination in ConsultarRemuneracoesPermanentes rejected.
+	eeNISS, _ := ss.ParseNISS(testEmployerNISS)
+	if _, err := c.ConsultarRemuneracoesPermanentes(ctx, ss.ConsultarRemuneracoesPermanentesRequest{
+		NISSEntidadeEmpregadora: eeNISS,
+		NumeroPagina:            -1,
+	}); !errors.Is(err, ss.ErrInvalidInput) {
+		t.Fatalf("negative numeroPagina want ErrInvalidInput, got %v", err)
+	}
+	if _, err := c.ConsultarRemuneracoesPermanentes(ctx, ss.ConsultarRemuneracoesPermanentesRequest{
+		NISSEntidadeEmpregadora: eeNISS,
+		NumeroRegistos:          -5,
+	}); !errors.Is(err, ss.ErrInvalidInput) {
+		t.Fatalf("negative numeroRegistos want ErrInvalidInput, got %v", err)
+	}
+	// Nit: isValidEuroAmount caps at 1e8.
+	wNISS, _ := ss.ParseNISS(testWorkerNISS)
+	overCap := []ss.ValorRemuneracaoAcerto{{
+		NISSTrabalhador:     wNISS,
+		AnoMes:              "202601",
+		TipoQualificacao:    ss.QualificacaoTCO,
+		NaturezaRemuneracao: "P",
+		Dias:                30,
+		Valor:               2e8,
+		Acerto:              ss.AcertoNao,
+	}}
+	if issues := ss.CheckRemuneracoes(testEmployerNISS, overCap); len(issues) == 0 {
+		t.Fatal("expected >1e8 euro amount to fail validation")
 	}
 }

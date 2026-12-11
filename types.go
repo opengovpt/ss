@@ -418,6 +418,31 @@ type CriarPedidoResponse struct {
 	DataExpiracao string `json:"dataExpiracao"`
 }
 
+// UnmarshalJSON accepts "numeroPedido" as either a JSON string or JSON number.
+func (r *CriarPedidoResponse) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		NumeroPedido  json.RawMessage `json:"numeroPedido"`
+		DataExpiracao string          `json:"dataExpiracao"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	r.DataExpiracao = raw.DataExpiracao
+	if len(raw.NumeroPedido) > 0 && string(raw.NumeroPedido) != "null" {
+		var s string
+		if err := json.Unmarshal(raw.NumeroPedido, &s); err == nil {
+			r.NumeroPedido = s
+		} else {
+			var n json.Number
+			if err := json.Unmarshal(raw.NumeroPedido, &n); err != nil {
+				return fmt.Errorf("numeroPedido: %w", err)
+			}
+			r.NumeroPedido = n.String()
+		}
+	}
+	return nil
+}
+
 // ---------- CI: Conta Corrente e Documentos de Pagamento ----------
 
 // DebitoAgrupado is one debt line inside NaturezaDebito (CI-O148).

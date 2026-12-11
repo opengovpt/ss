@@ -10,15 +10,19 @@ import (
 	"github.com/opengovpt/ss"
 )
 
-func (s *service) resolveNISSEE(given, fallback string) (string, error) {
+func (s *service) resolveNISSField(field, given, fallback string) (string, error) {
 	v := strings.TrimSpace(given)
 	if v == "" {
 		v = strings.TrimSpace(fallback)
 	}
 	if err := ss.ValidateNISS(v); err != nil {
-		return "", huma.Error422UnprocessableEntity("invalid nissEE: " + err.Error())
+		return "", huma.Error422UnprocessableEntity("invalid " + field + ": " + err.Error())
 	}
 	return v, nil
+}
+
+func (s *service) resolveNISSEE(given, fallback string) (string, error) {
+	return s.resolveNISSField("nissEE", given, fallback)
 }
 
 func (s *service) registerRoutes() {

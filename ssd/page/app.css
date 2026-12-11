@@ -65,6 +65,7 @@ input[type="text"], input[type="password"] {
 .tag { display: inline-block; padding: 2px 8px; border-radius: 6px; font-size: 0.78rem; font-weight: 600; background: var(--bg); }
 .tag.sent { background: var(--ok-bg); color: var(--ok-ink); }
 .tag.failed { background: #fde8e8; color: var(--danger); }
+.tag.unknown { background: var(--warn-bg); color: var(--warn-ink); border: 1px solid var(--warn-border); }
 .error { color: var(--danger); font-weight: 500; margin: 4px 0 0; }
 .ok { color: var(--ok-ink); font-weight: 600; }
 .hidden { display: none !important; }
